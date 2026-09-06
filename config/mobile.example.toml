@@ -1,0 +1,8 @@
+[logging]
+level = "INFO"
+
+[mobile]
+server_url = "http://127.0.0.1:8080"
+image_directory = "../var/mobile-images"
+log_path = "../var/logs/mobile.log"
+device_id = "${TERENTIY_MOBILE_DEVICE_ID}"

@@ -1,0 +1,40 @@
+[logging]
+level = "INFO"
+
+[agent]
+server_url = "http://127.0.0.1:8080"
+state_path = "../var/agent-state.json"
+agent_name = "laptop-edge-agent"
+camera_id = "camera-room-1"
+software_version = "0.1.0"
+installation_code = "TEST-INSTALLATION-CODE-001"
+heartbeat_interval_seconds = 5
+image_publish_interval_seconds = 5
+registration_poll_seconds = 2
+
+[agent.camera]
+rtsp_url = "${TERENTIY_RTSP_URL:-}"
+open_timeout_ms = 5000
+read_timeout_ms = 5000
+
+[agent.ml]
+#yolo26n.pt  # nano
+#yolo26s.pt  # small
+#yolo26m.pt  # medium — текущий вариант
+#yolo26l.pt  # large
+#yolo26x.pt  # extra large
+weights = "../yolo26m.pt"
+confidence_threshold = 0.25
+iou_threshold = 0.45
+image_size = 640
+device = "auto"
+diagnostic_image_directory = "../var/ml-diagnostics"
+
+[agent.motion]
+sample_interval_seconds = 1
+processing_width = 640
+pixel_threshold = 25
+min_area_ratio = 0.002
+ignore_top_ratio = 0.08
+blur_kernel_size = 5
+dilation_iterations = 2

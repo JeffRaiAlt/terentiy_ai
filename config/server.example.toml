@@ -1,0 +1,9 @@
+[logging]
+level = "INFO"
+
+[server]
+host = "127.0.0.1"
+port = 8080
+database_path = "../var/server.db"
+installation_codes_path = "../activation-codes.test.toml"
+agent_offline_after_seconds = 30

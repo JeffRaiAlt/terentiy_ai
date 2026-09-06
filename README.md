@@ -394,14 +394,5 @@ device token не попадают в репозиторий; в Git остаю�
 | Backend | `ApiHandler`, `TerentiyService`, DAO, `Database` | HTTP, прикладные правила и SQLite |
 | Эмулятор | `MobileClient` | пользовательская авторизация и привязка агента |
 
-## Проверка
-
-Запустите из IDE `run_tests.py`. Тестовая fake-камера находится только в каталоге
-`tests` и не является режимом работы production-агента.
-
-При желании консольные команды `terentiy-db-provision`, `terentiy-db-seed`, `terentiy-server`,
-`terentiy-agent` и `terentiy-mobile` устанавливаются через `py -3 -m pip install -e .` (pip при
-необходимости загрузит build-зависимость `setuptools`).
-
 Backend использует FastAPI и Uvicorn для HTTP-адаптера, а SQLite для локального
 хранения. Прикладной сервис и DAO не зависят от HTTP-фреймворка.

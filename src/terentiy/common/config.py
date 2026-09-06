@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import os
+import re
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Z][A-Z0-9_]*)(?::-([^}]*))?\}")
+
+
+def _expand_env(value: Any) -> Any:
+    """Рекурсивно раскрыть `${NAME}` и `${NAME:-default}` в значениях TOML."""
+    if isinstance(value, dict):
+        return {key: _expand_env(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_expand_env(item) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def replace(match: re.Match[str]) -> str:
+        """Подставить одну переменную либо ее явно заданное значение по умолчанию."""
+        name = match.group(1)
+        default = match.group(2)
+        if name not in os.environ and default is None:
+            raise ValueError(f"Environment variable {name} is required")
+        return os.environ.get(name, default or "")
+
+    return _ENV_PATTERN.sub(replace, value)
+
+
+def load_toml(path: str | Path) -> dict[str, Any]:
+    """Прочитать TOML-файл целиком и раскрыть ссылки на переменные окружения."""
+    with Path(path).open("rb") as file:
+        return _expand_env(tomllib.load(file))
+
+
+def _load_section(path: str | Path, section: str) -> dict[str, Any]:
+    """Expand secrets only for the component being started."""
+    with Path(path).open("rb") as file:
+        data = tomllib.load(file)
+    if section not in data:
+        raise ValueError(f"Missing [{section}] section in {path}")
+    return _expand_env(data[section])
+
+
+def _resolve_config_path(config_path: Path, value: str | Path) -> Path:
+    """Вернуть абсолютный нормализованный путь из значения в TOML-конфигурации."""
+    path = Path(value)
+    if not path.is_absolute():
+        path = config_path.parent / path
+    return path.resolve()
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """Типизированная конфигурация локального backend-сервера."""
+    host: str
+    port: int
+    database_path: Path
+    installation_codes_path: Path
+    agent_offline_after_seconds: int = 30
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "ServerConfig":
+        """Создать настройки сервера из секции ``[server]`` TOML-файла."""
+        config_path = Path(path).resolve()
+        data = _load_section(path, "server")
+        return cls(
+            host=data["host"], port=int(data["port"]),
+            database_path=_resolve_config_path(config_path, data["database_path"]),
+            installation_codes_path=_resolve_config_path(config_path, data["installation_codes_path"]),
+            agent_offline_after_seconds=int(data.get("agent_offline_after_seconds", 30)),
+        )
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    """Общие настройки наглядного журнала всех локальных компонентов."""
+
+    level: str = "INFO"
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "LoggingConfig":
+        """Прочитать необязательную секцию ``[logging]`` с безопасным default."""
+        with Path(path).open("rb") as file:
+            data = tomllib.load(file).get("logging", {})
+        return cls(level=str(data.get("level", "INFO")).upper())
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    """Parameters required to open and read the single RTSP camera."""
+
+    rtsp_url: str = ""
+    open_timeout_ms: int = 5000
+    read_timeout_ms: int = 5000
+
+
+@dataclass(frozen=True)
+class MlConfig:
+    """Настройки локального YOLO-инференса только для класса person."""
+
+    weights: str = "yolo26m.pt"
+    confidence_threshold: float = 0.25
+    iou_threshold: float = 0.45
+    image_size: int = 640
+    device: str = "auto"
+    diagnostic_image_directory: Path = Path("var/ml-diagnostics")
+
+
+@dataclass(frozen=True)
+class MotionConfig:
+    """Настройки независимой детекции изменений для неподвижной камеры."""
+
+    sample_interval_seconds: float = 1.0
+    processing_width: int = 640
+    pixel_threshold: int = 25
+    min_area_ratio: float = 0.002
+    ignore_top_ratio: float = 0.08
+    blur_kernel_size: int = 5
+    dilation_iterations: int = 2
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """Настройки edge-агента, его идентификаторов и периодических операций."""
+    server_url: str
+    state_path: Path
+    agent_name: str
+    camera_id: str
+    software_version: str
+    installation_code: str
+    heartbeat_interval_seconds: float
+    image_publish_interval_seconds: float
+    registration_poll_seconds: float
+    camera: CameraConfig
+    ml: MlConfig = field(default_factory=MlConfig)
+    motion: MotionConfig = field(default_factory=MotionConfig)
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "AgentConfig":
+        """Создать настройки агента и камеры из секции ``[agent]``."""
+        config_path = Path(path).resolve()
+        data = _load_section(path, "agent")
+        camera = data["camera"]
+        ml = data.get("ml", {})
+        motion = data.get("motion", {})
+        state_path = _resolve_config_path(config_path, data["state_path"])
+        diagnostic_image_directory = _resolve_config_path(
+            config_path, ml.get("diagnostic_image_directory", "var/ml-diagnostics")
+        )
+        weights = _resolve_config_path(config_path, ml.get("weights", "yolo26m.pt"))
+        return cls(
+            server_url=data["server_url"].rstrip("/"),
+            state_path=state_path, agent_name=data["agent_name"],
+            camera_id=data["camera_id"], software_version=data["software_version"], installation_code=data["installation_code"],
+            heartbeat_interval_seconds=float(data.get("heartbeat_interval_seconds", 5)),
+            image_publish_interval_seconds=float(data.get("image_publish_interval_seconds", 5)),
+            registration_poll_seconds=float(data.get("registration_poll_seconds", 2)),
+            camera=CameraConfig(
+                rtsp_url=camera.get("rtsp_url", ""),
+                open_timeout_ms=int(camera.get("open_timeout_ms", 5000)),
+                read_timeout_ms=int(camera.get("read_timeout_ms", 5000)),
+            ),
+            ml=MlConfig(
+                weights=str(weights),
+                confidence_threshold=float(ml.get("confidence_threshold", 0.25)),
+                iou_threshold=float(ml.get("iou_threshold", 0.45)),
+                image_size=int(ml.get("image_size", 640)),
+                device=str(ml.get("device", "auto")),
+                diagnostic_image_directory=diagnostic_image_directory,
+            ),
+            motion=MotionConfig(
+                sample_interval_seconds=float(motion.get("sample_interval_seconds", 1.0)),
+                processing_width=int(motion.get("processing_width", 640)),
+                pixel_threshold=int(motion.get("pixel_threshold", 25)),
+                min_area_ratio=float(motion.get("min_area_ratio", 0.002)),
+                ignore_top_ratio=float(motion.get("ignore_top_ratio", 0.08)),
+                blur_kernel_size=int(motion.get("blur_kernel_size", 5)),
+                dilation_iterations=int(motion.get("dilation_iterations", 2)),
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class MobileConfig:
+    """Настройки подключения CLI-эмулятора к backend."""
+    server_url: str
+    image_directory: Path
+    log_path: Path
+    device_id: str
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "MobileConfig":
+        """Создать настройки эмулятора из секции ``[mobile]``."""
+        config_path = Path(path).resolve()
+        data = _load_section(path, "mobile")
+        return cls(
+            server_url=data["server_url"].rstrip("/"),
+            image_directory=_resolve_config_path(
+                config_path, data.get("image_directory", "var/mobile-images")
+            ),
+            log_path=_resolve_config_path(config_path, data.get("log_path", "var/logs/mobile.log")),
+            device_id=data["device_id"],
+        )
