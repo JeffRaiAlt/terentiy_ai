@@ -49,6 +49,28 @@ heartbeat_interval_seconds = 1
 registration_poll_seconds = 1
 [agent.camera]
 rtsp_url = "rtsp://camera/stream"
+[agent.pose]
+# Pose-секция обязательна в новой edge-конфигурации и не использует server secret.
+weights = "pose.pt"
+provider = "ultralytics"
+confidence_threshold = 0.25
+keypoint_confidence_threshold = 0.25
+iou_threshold = 0.45
+image_size = 640
+device = "cpu"
+sample_interval_seconds = 0.5
+diagnostic_enabled = false
+diagnostic_image_directory = "pose-diagnostics"
+diagnostic_max_images = 2
+min_keypoint_span_pixels = 80
+mediapipe_num_poses = 1
+mediapipe_min_pose_detection_confidence = 0.5
+mediapipe_min_pose_presence_confidence = 0.5
+mediapipe_min_tracking_confidence = 0.5
+mmpose_pose2d = "human"
+mmpose_pose2d_weights = ""
+mmpose_detector = ""
+mmpose_detector_weights = ""
 ''', encoding="utf-8")
             self.assertEqual("agent", AgentConfig.from_file(path).agent_name)
 

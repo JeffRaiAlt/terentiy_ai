@@ -9,12 +9,39 @@ from terentiy.common.logging import configure_logging
 from terentiy.edge.agent import EdgeAgent, ImagePipeline
 from terentiy.edge.backend import BackendClient
 from terentiy.edge.camera import OpenCvRtspCamera
-from terentiy.edge.media import JpegEncoder, MlDiagnosticImageWriter, MotionDiagnosticImageWriter
+from terentiy.edge.media import (
+    JpegEncoder, MlDiagnosticImageWriter, MotionDiagnosticImageWriter,
+    PoseDiagnosticImageWriter,
+)
 from terentiy.edge.ml import ModelMlAdapter
 from terentiy.edge.motion import MotionDetector
+from terentiy.edge.pose import ModelPoseAdapter
+from terentiy.edge.pose_factory import PoseModelFactory
 from terentiy.edge.state import AgentStateStore
 from terentiy.ml.model import UltralyticsYoloPersonDetectionModel
 from terentiy.motion.model import OpenCvFrameDifferenceMotionModel
+
+
+def _log_model_configuration(logger: logging.Logger, config: AgentConfig) -> None:
+    """Вывести отдельный читаемый блок, чтобы активные модели были видны в первых строках лога."""
+    # Разделители намеренно одинаковы: их легко найти поиском среди логов долгого запуска.
+    logger.info("#################### МОДЕЛИ ####################")
+    # Обычный ML detector по-прежнему обслуживает публикацию кадров на backend.
+    logger.info("PERSON ML      | Ultralytics YOLO | weights=%s | device=%s | size=%s | conf=%.2f | iou=%.2f",
+                config.ml.weights, config.ml.device, config.ml.image_size,
+                config.ml.confidence_threshold, config.ml.iou_threshold)
+    # Pose provider отделён от PERSON ML: он запускается по своему расписанию.
+    logger.info("POSE           | provider=%s | every=%ss | keypoint_conf=%.2f | min_span=%spx",
+                config.pose.provider, config.pose.sample_interval_seconds,
+                config.pose.keypoint_confidence_threshold, config.pose.min_keypoint_span_pixels)
+    if config.pose.provider.strip().lower() == "onnx_rtmpose":
+        # Две ONNX-модели показываем на отдельных строках, чтобы не путать detector и pose estimator.
+        logger.info("POSE DETECTOR  | %s ONNX | weights=%s | person_conf=%.2f | input=%s",
+                    config.pose.onnx_person_detector, config.pose.onnx_detector_weights,
+                    config.pose.confidence_threshold, config.pose.image_size)
+        logger.info("POSE KEYPOINTS | RTMPose ONNX | weights=%s | device=%s",
+                    config.pose.onnx_pose_weights, config.pose.device)
+    logger.info("##################################################")
 
 
 def run(config_path: str | Path = "config/agent.toml") -> None:
@@ -27,12 +54,15 @@ def run(config_path: str | Path = "config/agent.toml") -> None:
         config.agent_name, config.camera_id, config.server_url,
         config.image_publish_interval_seconds,
     )
-    logger.info(
-        "ML configuration | weights=%s | device=%s | image_size=%s | conf=%.2f | iou=%.2f",
-        config.ml.weights, config.ml.device, config.ml.image_size,
-        config.ml.confidence_threshold, config.ml.iou_threshold,
-    )
+    _log_model_configuration(logger, config)
     logger.info("ML diagnostic images | directory=%s", config.ml.diagnostic_image_directory)
+    logger.info(
+        "Pose configuration | provider=%s | weights=%s | every=%ss | person_conf=%.2f | keypoint_conf=%.2f | min_span=%spx | diagnostics=%s | directory=%s | max_images=%s",
+        config.pose.provider, config.pose.weights, config.pose.sample_interval_seconds, config.pose.confidence_threshold,
+        config.pose.keypoint_confidence_threshold,
+        config.pose.min_keypoint_span_pixels, config.pose.diagnostic_enabled,
+        config.pose.diagnostic_image_directory, config.pose.diagnostic_max_images,
+    )
     logger.info(
         "Motion configuration | sample_every=%ss | width=%s | pixel_threshold=%s | min_area_ratio=%.4f",
         config.motion.sample_interval_seconds, config.motion.processing_width,
@@ -45,6 +75,8 @@ def run(config_path: str | Path = "config/agent.toml") -> None:
         image_size=config.ml.image_size,
         device=config.ml.device,
     )
+    # Фабрика подменяет только ML backend; person/motion и edge orchestration не меняются.
+    pose_model = PoseModelFactory.create(config.pose)
     agent = EdgeAgent(
         config, BackendClient(config.server_url), OpenCvRtspCamera(config.camera),
         AgentStateStore(config.state_path),
@@ -56,6 +88,14 @@ def run(config_path: str | Path = "config/agent.toml") -> None:
             motion_diagnostic_writer=MotionDiagnosticImageWriter(
                 config.ml.diagnostic_image_directory
             ),
+            # Writer отсутствует при false, поэтому отключение не создаёт локальных JPEG.
+            pose_diagnostic_writer=(
+                PoseDiagnosticImageWriter(
+                    config.pose.diagnostic_image_directory, config.pose.diagnostic_max_images
+                )
+                if config.pose.diagnostic_enabled else None
+            ),
+            pose=ModelPoseAdapter(pose_model),
         ),
     )
     try:

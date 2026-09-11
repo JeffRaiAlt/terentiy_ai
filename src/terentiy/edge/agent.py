@@ -15,9 +15,12 @@ from terentiy.edge.media import (
     MlDiagnosticImageWriter,
     MotionDiagnosticImageWriter,
     MotionJpegEncoder,
+    PoseDiagnosticImageWriter,
+    PoseJpegEncoder,
 )
 from terentiy.edge.ml import FrameInput, MlAdapter, PersonDetectionResult
 from terentiy.edge.motion import MotionDetectionResult, MotionDetector
+from terentiy.edge.pose import PoseAdapter, PoseDetectionResult
 from terentiy.edge.state import AgentIdentity, AgentStateStore
 
 
@@ -39,11 +42,18 @@ class ImagePipeline:
     motion_encoder: MotionJpegEncoder | None = None
     diagnostic_writer: MlDiagnosticImageWriter | None = None
     motion_diagnostic_writer: MotionDiagnosticImageWriter | None = None
+    # Pose-зависимости отдельны от старого person/motion pipeline.
+    pose: PoseAdapter | None = None
+    pose_encoder: PoseJpegEncoder | None = None
+    pose_diagnostic_writer: PoseDiagnosticImageWriter | None = None
 
     def __post_init__(self) -> None:
         """Создать используемый по умолчанию motion-кодировщик."""
         if self.motion_encoder is None:
             self.motion_encoder = MotionJpegEncoder()
+        # Кодировщик создаём только для подключённого pose-контура.
+        if self.pose is not None and self.pose_encoder is None:
+            self.pose_encoder = PoseJpegEncoder()
 
 
 class EdgeAgent:
@@ -65,6 +75,8 @@ class EdgeAgent:
         self.last_frame_at: str | None = None
         self._last_image_publish = 0.0
         self._last_heartbeat = 0.0
+        # Отдельное монотонное время исключает влияние смены системных часов на интервал 0,5 с.
+        self._last_pose_detection = 0.0
 
     def ensure_registration(self) -> None:
         """Активировать агент заранее прошитым кодом его установки."""
@@ -146,6 +158,74 @@ class EdgeAgent:
         if self.image_pipeline.motion_detector is None:
             return MotionDetectionResult(success=True, background_ready=False, motion_present=False)
         return self.image_pipeline.motion_detector.detect(frame)
+
+    def detect_pose(self, frame: object, captured_at: datetime) -> PoseDetectionResult | None:
+        """Выполнить независимый pose-инференс или вернуть ``None``, если он недоступен."""
+        # Person detection не используется здесь намеренно: это отдельная модель и контракт.
+        if self.image_pipeline.pose is None or not self.image_pipeline.pose.ready:
+            LOGGER.warning("Pose model is not ready; pose detection skipped")
+            return None
+        result = self.image_pipeline.pose.detect(FrameInput(
+            camera_id=self.config.camera_id, captured_at=captured_at, image=frame,
+        ))
+        if not result.success:
+            LOGGER.error("Pose inference failed [%s]", result.error_code)
+            return None
+        return result
+
+    @staticmethod
+    def _format_pose_keypoints(result: PoseDetectionResult) -> str:
+        """Собрать читаемую однострочную запись всех координат для production-лога."""
+        # Формат включает имя, координаты и confidence, чтобы лог был самодостаточным.
+        return "; ".join(
+            "P{}[{}]".format(
+                person_index,
+                ", ".join(
+                    f"{point.name}=({point.x:.1f},{point.y:.1f};{point.confidence:.2f})"
+                    for point in person.keypoints
+                ),
+            )
+            for person_index, person in enumerate(result.people, start=1)
+        ) or "no people"
+
+    def save_pose_diagnostic(
+        self, frame: object, captured_at: datetime, result: PoseDetectionResult,
+    ) -> str | None:
+        """Сохранить pose-JPEG при включённой диагностике и вернуть имя файла для лога."""
+        writer = self.image_pipeline.pose_diagnostic_writer
+        encoder = self.image_pipeline.pose_encoder
+        # Выключенная диагностика не создаёт ни каталога, ни JPEG, ни побочных файлов.
+        if writer is None or encoder is None:
+            return None
+        try:
+            # Рисуем точки только перед локальным сохранением, не посылая JPEG на сервер.
+            jpeg = encoder.encode(frame, result)
+            path = writer.save(jpeg, captured_at, result)
+            # В логе нужно имя, а не абсолютный путь, как требует план шага.
+            return path.name
+        except (OSError, RuntimeError) as error:
+            LOGGER.exception("Pose diagnostic image save failed | error=%s", error)
+            return None
+
+    def run_pose_detection(self, frame: object, captured_at: datetime) -> None:
+        """Распознать позу, опционально сохранить JPEG и записать связанный результат в лог."""
+        result = self.detect_pose(frame, captured_at)
+        # Ошибки уже залогированы ``detect_pose``; успешный пустой кадр не является ошибкой.
+        if result is None:
+            return
+        diagnostic_name = self.save_pose_diagnostic(frame, captured_at, result)
+        LOGGER.info(
+            "Pose detection complete | people=%s | keypoints=%s | diagnostic_image=%s",
+            len(result.people), self._format_pose_keypoints(result), diagnostic_name or "none",
+        )
+
+    def is_pose_due(self, monotonic_now: float) -> bool:
+        """Проверить расписание pose без чтения камеры и без зависимости от системных часов."""
+        # Отдельная проверка делает правило 0,5 с прозрачным и unit-testable.
+        return (
+            self.image_pipeline.pose is not None
+            and monotonic_now - self._last_pose_detection >= self.config.pose.sample_interval_seconds
+        )
 
     def encode_person_image(self, frame: object, detection: PersonDetectionResult) -> bytes:
         """Закодировать кадр с разметкой результатов детекции людей в JPEG."""
@@ -263,7 +343,11 @@ class EdgeAgent:
 
     def _wait_for_next_cycle(self) -> None:
         """Выдержать интервал опроса камеры перед следующей итерацией цикла."""
-        time.sleep(self.config.motion.sample_interval_seconds)
+        # Без pose сохраняем старую частоту цикла; с pose кадр проверяется не реже 0,5 с.
+        interval = self.config.motion.sample_interval_seconds
+        if self.image_pipeline.pose is not None:
+            interval = min(interval, self.config.pose.sample_interval_seconds)
+        time.sleep(interval)
 
     def run(self) -> None:
         """Запустить регистрацию, чтение камеры, heartbeat и переподключение."""
@@ -274,6 +358,11 @@ class EdgeAgent:
                 self._ensure_camera_connection()
                 frame = self.read_camera_frame()
                 monotonic_now = time.monotonic()
+                # Pose живёт вне ветки публикации изображения и поэтому не зависит от backend.
+                if frame is not None and self.is_pose_due(monotonic_now):
+                    self.run_pose_detection(frame, datetime.now(timezone.utc))
+                    # Обновляем время даже при ошибке, чтобы не устроить цикл повторных ошибок.
+                    self._last_pose_detection = monotonic_now
                 if frame is not None and (
                     monotonic_now - self._last_image_publish
                     >= self.config.image_publish_interval_seconds

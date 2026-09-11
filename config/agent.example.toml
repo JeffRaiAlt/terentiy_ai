@@ -38,3 +38,46 @@ min_area_ratio = 0.002
 ignore_top_ratio = 0.08
 blur_kernel_size = 5
 dilation_iterations = 2
+
+[agent.pose]
+# Выберите ровно один provider; все варианты возвращают общий COCO body-17 контракт:
+# - "ultralytics": weights = путь к YOLO pose .pt (использует weights, confidence_threshold, iou_threshold, image_size, device).
+# - "mediapipe": weights = pose_landmarker_*.task (использует mediapipe_* и общие keypoint/min-span пороги).
+# - "onnx_rtmpose": RTMDet/YOLO person detector + RTMPose (использует onnx_person_detector, onnx_detector_weights, onnx_pose_weights).
+# - "mmpose": экспериментальный PyTorch/OpenMMLab backend (использует mmpose_* и device).
+provider = "ultralytics"
+# Поле weights читают только ultralytics и mediapipe; для onnx_* и mmpose оно не используется.
+weights = "../yolo26n-pose.pt"
+confidence_threshold = 0.15
+# Не рисовать и не логировать отдельные точки с confidence ниже этого порога.
+keypoint_confidence_threshold = 0.25
+iou_threshold = 0.45
+# Используют только ultralytics и onnx_rtmpose.
+image_size = 640
+# Используется только ultralytics и mmpose; "auto" выбирает доступный accelerator.
+device = "auto"
+# Координаты позы снимаются независимо от motion и публикации на сервер.
+sample_interval_seconds = 0.5
+# На бою JPEG выключены; координаты keypoints всё равно пишутся в лог.
+diagnostic_enabled = true
+diagnostic_image_directory = "../var/pose-diagnostics"
+# После записи остаются только N самых новых pose-изображений.
+diagnostic_max_images = 30
+# Отсекает узкие ложные позы предметов, например тряпки на двери.
+min_keypoint_span_pixels = 80
+# Только provider = "mediapipe": количество поз и пороги собственных стадий MediaPipe.
+mediapipe_num_poses = 1
+mediapipe_min_pose_detection_confidence = 0.5
+mediapipe_min_pose_presence_confidence = 0.5
+mediapipe_min_tracking_confidence = 0.5
+# Только provider = "mmpose": alias/config pose и необязательные локальные checkpoint-ы.
+# ``human`` выбирает стандартную связку RTMPose + person detector из MMPose.
+mmpose_pose2d = "human"
+# Можно указать локальные пути к custom config/checkpoint вместо alias и пустой строки.
+mmpose_pose2d_weights = ""
+mmpose_detector = ""
+mmpose_detector_weights = ""
+# Только provider = "onnx_rtmpose". Допустимые detector-типы: "yolo" или "rtmdet".
+onnx_person_detector = "rtmdet"
+onnx_detector_weights = "../rtmdet-m-person.onnx"
+onnx_pose_weights = "../models/rtmpose-t/20230831/rtmpose_onnx/rtmpose-t_simcc-body7_pt-body7_420e-256x192-026a1439_20230504/end2end.onnx"

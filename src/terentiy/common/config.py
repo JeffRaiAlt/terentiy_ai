@@ -125,6 +125,54 @@ class MotionConfig:
 
 
 @dataclass(frozen=True)
+class PoseConfig:
+    """Настройки независимого YOLO pose-инференса и его локальной диагностики."""
+
+    # Веса pose-модели намеренно не совпадают с весами person detector.
+    weights: str = "yolo26n-pose.pt"
+    # Имя backend-а выбирает реализацию контракта, не меняя остальной edge pipeline.
+    provider: str = "ultralytics"
+    # Порог уверенности передаётся непосредственно в Ultralytics.
+    confidence_threshold: float = 0.15
+    # Отдельный порог для keypoints: слабые точки не засоряют JPEG и журнал.
+    keypoint_confidence_threshold: float = 0.25
+    # IoU управляет объединением пересекающихся pose-кандидатов.
+    iou_threshold: float = 0.45
+    # Размер входа модели; исходный кадр для диагностики не уменьшается.
+    image_size: int = 640
+    # ``auto`` выбирает ускоритель так же, как и обычная YOLO-модель.
+    device: str = "auto"
+    # Pose запускается независимо от публикации кадров и motion detection.
+    sample_interval_seconds: float = 0.5
+    # На бою запись изображений выключена, но координаты остаются в логе.
+    diagnostic_enabled: bool = False
+    # Каталог pose-JPEG отделён от существующей ML/motion-диагностики.
+    diagnostic_image_directory: Path = Path("var/pose-diagnostics")
+    # После записи храним только указанное число самых новых изображений.
+    diagnostic_max_images: int = 100
+    # Узкие вертикальные объекты не считаются человеком, даже если YOLO дал им позу.
+    min_keypoint_span_pixels: float = 80.0
+    # MediaPipe умеет возвращать несколько поз; для домашней камеры достаточно одной.
+    mediapipe_num_poses: int = 1
+    # Эти три порога использует сам MediaPipe на этапах detection/presence/tracking.
+    mediapipe_min_pose_detection_confidence: float = 0.5
+    mediapipe_min_pose_presence_confidence: float = 0.5
+    mediapipe_min_tracking_confidence: float = 0.5
+    # Alias, имя модели или путь к pose-конфигурации MMPose; ``human`` — RTMPose preset.
+    mmpose_pose2d: str = "human"
+    # Пустое значение разрешает MMPose подобрать checkpoint по alias; путь задаётся при custom-модели.
+    mmpose_pose2d_weights: str = ""
+    # Пустое значение даёт MMPose выбрать detector, совместимый с pose preset.
+    mmpose_detector: str = ""
+    # Локальный checkpoint detector-а требуется только при явно заданном custom detector-е.
+    mmpose_detector_weights: str = ""
+    # ONNX runtime-пайплайн: person detector выдаёт bbox, RTMPose выдаёт keypoints внутри bbox.
+    onnx_detector_weights: str = "yolo26m.onnx"
+    onnx_pose_weights: str = "models/rtmpose-t/end2end.onnx"
+    onnx_person_detector: str = "yolo"
+
+
+@dataclass(frozen=True)
 class AgentConfig:
     """Настройки edge-агента, его идентификаторов и периодических операций."""
     server_url: str
@@ -139,6 +187,7 @@ class AgentConfig:
     camera: CameraConfig
     ml: MlConfig = field(default_factory=MlConfig)
     motion: MotionConfig = field(default_factory=MotionConfig)
+    pose: PoseConfig = field(default_factory=PoseConfig)
 
     @classmethod
     def from_file(cls, path: str | Path) -> "AgentConfig":
@@ -148,11 +197,16 @@ class AgentConfig:
         camera = data["camera"]
         ml = data.get("ml", {})
         motion = data.get("motion", {})
+        pose = data["pose"]
         state_path = _resolve_config_path(config_path, data["state_path"])
         diagnostic_image_directory = _resolve_config_path(
             config_path, ml.get("diagnostic_image_directory", "var/ml-diagnostics")
         )
         weights = _resolve_config_path(config_path, ml.get("weights", "yolo26m.pt"))
+        pose_diagnostic_image_directory = _resolve_config_path(
+            config_path, pose["diagnostic_image_directory"]
+        )
+        pose_weights = _resolve_config_path(config_path, pose["weights"])
         return cls(
             server_url=data["server_url"].rstrip("/"),
             state_path=state_path, agent_name=data["agent_name"],
@@ -181,6 +235,35 @@ class AgentConfig:
                 ignore_top_ratio=float(motion.get("ignore_top_ratio", 0.08)),
                 blur_kernel_size=int(motion.get("blur_kernel_size", 5)),
                 dilation_iterations=int(motion.get("dilation_iterations", 2)),
+            ),
+            pose=PoseConfig(
+                weights=str(pose_weights),
+                provider=str(pose["provider"]),
+                confidence_threshold=float(pose["confidence_threshold"]),
+                keypoint_confidence_threshold=float(pose["keypoint_confidence_threshold"]),
+                iou_threshold=float(pose["iou_threshold"]),
+                image_size=int(pose["image_size"]),
+                device=str(pose["device"]),
+                sample_interval_seconds=float(pose["sample_interval_seconds"]),
+                diagnostic_enabled=bool(pose["diagnostic_enabled"]),
+                diagnostic_image_directory=pose_diagnostic_image_directory,
+                diagnostic_max_images=int(pose["diagnostic_max_images"]),
+                min_keypoint_span_pixels=float(pose["min_keypoint_span_pixels"]),
+                mediapipe_num_poses=int(pose["mediapipe_num_poses"]),
+                mediapipe_min_pose_detection_confidence=float(
+                    pose["mediapipe_min_pose_detection_confidence"]
+                ),
+                mediapipe_min_pose_presence_confidence=float(
+                    pose["mediapipe_min_pose_presence_confidence"]
+                ),
+                mediapipe_min_tracking_confidence=float(pose["mediapipe_min_tracking_confidence"]),
+                mmpose_pose2d=str(pose["mmpose_pose2d"]),
+                mmpose_pose2d_weights=str(pose["mmpose_pose2d_weights"]),
+                mmpose_detector=str(pose["mmpose_detector"]),
+                mmpose_detector_weights=str(pose["mmpose_detector_weights"]),
+                onnx_detector_weights=str(_resolve_config_path(config_path, pose.get("onnx_detector_weights", "yolo26m.onnx"))),
+                onnx_pose_weights=str(_resolve_config_path(config_path, pose.get("onnx_pose_weights", "models/rtmpose-t/end2end.onnx"))),
+                onnx_person_detector=str(pose.get("onnx_person_detector", "yolo")),
             ),
         )
 

@@ -6,6 +6,7 @@ from typing import Any
 
 from terentiy.edge.motion import MotionDetectionResult
 from terentiy.edge.ml import PersonDetectionResult
+from terentiy.edge.pose import PoseDetectionResult
 
 
 class JpegEncoder:
@@ -139,4 +140,125 @@ class MotionDiagnosticImageWriter:
         )
         destination = self._directory / filename
         destination.write_bytes(jpeg)
+        return destination
+
+
+class PoseJpegEncoder:
+    """Создаёт кадр с номерами keypoints и крупной легендой в правой колонке."""
+
+    def __init__(self, quality: int = 85) -> None:
+        """Проверить качество будущего JPEG один раз при создании кодировщика."""
+        if not 1 <= quality <= 100:
+            raise ValueError("Pose JPEG quality must be between 1 and 100")
+        self._quality = quality
+
+    def encode(self, frame: Any, result: PoseDetectionResult) -> bytes:
+        """Создать JPEG: цифры на точках, расшифровка с координатами — справа."""
+        try:
+            import cv2
+            import numpy as np
+        except ImportError as error:
+            raise RuntimeError("OpenCV is required to encode a pose image") from error
+        # Нумерация общая для кадра, поэтому номер на точке однозначно находит строку справа.
+        numbered_points = [
+            (person_index, point)
+            for person_index, person in enumerate(result.people, start=1)
+            for point in person.keypoints
+        ]
+        # Каждая строка достаточно высокая для крупного, читаемого текста.
+        line_height = 30
+        # Заголовок и внутренние отступы занимают ещё две строки.
+        legend_height = 25 + line_height * (len(numbered_points) + 1)
+        # Если точек много, увеличиваем холст вниз, а не накладываем подписи друг на друга.
+        image_height = max(frame.shape[0], legend_height)
+        # Белая правая колонка вмещает полные названия ключевых точек и координаты.
+        # Ширина покрывает заголовок и длинные названия вроде ``right_shoulder``.
+        legend_width = 620
+        # Новый canvas гарантирует, что исходный кадр не изменится для остальных контуров.
+        image = np.full((image_height, frame.shape[1] + legend_width, 3), 255, dtype=frame.dtype)
+        # Копируем исходное изображение только в левую часть диагностического JPEG.
+        image[:frame.shape[0], :frame.shape[1]] = frame
+        # Top-down ONNX pipeline рисует bbox, переданный RTMPose, для ручной проверки crop-а.
+        for person_index, person in enumerate(result.people, start=1):
+            if person.bbox_xyxy is None:
+                continue
+            x1, y1, x2, y2 = (round(value) for value in person.bbox_xyxy)
+            cv2.rectangle(image, (x1, y1), (x2, y2), (255, 0, 255), 3)
+            cv2.putText(image, f"P{person_index} detector bbox", (x1, max(28, y1 - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 0, 255), 2, cv2.LINE_AA)
+        # Серый фон под незаполненной нижней частью кадра отделяет её от белой легенды.
+        if image_height > frame.shape[0]:
+            image[frame.shape[0]:, :frame.shape[1]] = (245, 245, 245)
+        # Вертикальная линия визуально разделяет камеру и список точек.
+        cv2.line(image, (frame.shape[1], 0), (frame.shape[1], image_height), (80, 80, 80), 2)
+        # Крупный заголовок объясняет формат каждой строки списка.
+        cv2.putText(
+            image, "POSE KEYPOINTS: number / name / x, y / confidence",
+            (frame.shape[1] + 14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 2,
+            cv2.LINE_AA,
+        )
+        # Пустой результат — успешная детекция без человека, а не сбой отрисовки.
+        if not numbered_points:
+            cv2.putText(
+                image, "NO PEOPLE DETECTED", (frame.shape[1] + 14, 75),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 220), 2, cv2.LINE_AA,
+            )
+            cv2.putText(
+                image, "There are no keypoints for this frame.", (frame.shape[1] + 14, 110),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.68, (70, 70, 70), 2, cv2.LINE_AA,
+            )
+        for point_number, (person_index, point) in enumerate(numbered_points, start=1):
+            # Целые пиксели нужны OpenCV; исходные float сохраняются для подписи справа.
+            x, y = round(point.x), round(point.y)
+            # Зелёный означает видимую точку, оранжевый — нулевую confidence модели.
+            color = (0, 180, 0) if point.confidence > 0 else (0, 140, 255)
+            # Белый круг и тёмная обводка делают номер различимым на светлом и тёмном фоне.
+            cv2.circle(image, (x, y), 13, (255, 255, 255), -1)
+            cv2.circle(image, (x, y), 13, color, 3)
+            # Цифра заменяет длинную подпись рядом с точкой и не перекрывает соседние точки.
+            number_size, _ = cv2.getTextSize(str(point_number), cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
+            cv2.putText(
+                image, str(point_number), (x - number_size[0] // 2, y + number_size[1] // 2),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 2, cv2.LINE_AA,
+            )
+            # Каждая легенда остаётся на собственной строке в правой колонке.
+            line_y = 28 + line_height * point_number
+            legend = (
+                f"{point_number:02d}. P{person_index} {point.name}: "
+                f"({point.x:.0f}, {point.y:.0f}), conf {point.confidence:.2f}"
+            )
+            cv2.putText(
+                image, legend, (frame.shape[1] + 14, line_y), cv2.FONT_HERSHEY_SIMPLEX,
+                0.68, color, 2, cv2.LINE_AA,
+            )
+        success, encoded = cv2.imencode(
+            ".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), self._quality]
+        )
+        if not success:
+            raise RuntimeError("OpenCV failed to encode the pose image as JPEG")
+        return encoded.tobytes()
+
+
+class PoseDiagnosticImageWriter:
+    """Сохраняет pose-JPEG и сразу удаляет файлы старше заданного лимита."""
+
+    def __init__(self, directory: Path, max_images: int) -> None:
+        """Запомнить узкий каталог pose-диагностики и проверить лимит хранения."""
+        if max_images < 1:
+            raise ValueError("Pose diagnostic max_images must be at least 1")
+        self._directory = directory
+        self._max_images = max_images
+
+    def save(self, jpeg: bytes, captured_at: datetime, result: PoseDetectionResult) -> Path:
+        """Записать JPEG, затем оставить в каталоге только последние ``max_images`` файлов."""
+        self._directory.mkdir(parents=True, exist_ok=True)
+        timestamp = captured_at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        # Имя пригодно для прямой ссылки из лога и несёт минимальный контекст кадра.
+        destination = self._directory / f"{timestamp}_pose_people-{len(result.people):02d}.jpg"
+        destination.write_bytes(jpeg)
+        # Сортировка по имени корректна, потому что имя начинается с UTC timestamp.
+        images = sorted(self._directory.glob("*_pose_people-*.jpg"))
+        # Удаляем только собственные pose-файлы, не затрагивая ML/motion изображения.
+        for stale_path in images[:-self._max_images]:
+            stale_path.unlink()
         return destination

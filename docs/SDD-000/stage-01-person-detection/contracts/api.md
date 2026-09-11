@@ -3,6 +3,8 @@
 **Статус:** реализовано  
 **Версия:** 1.0
 
+Машиночитаемая OpenAPI-спецификация mobile ↔ server: [mobile-server.openapi.yaml](mobile-server.openapi.yaml).
+
 ## Авторизация
 
 Защищённые маршруты принимают `Authorization: Bearer <token>`.
