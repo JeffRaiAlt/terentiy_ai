@@ -3,13 +3,18 @@ from __future__ import annotations
 import base64
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from terentiy.common.config import AgentConfig
 from terentiy.common.http_client import ApiError
 from terentiy.edge.backend import BackendClient
-from terentiy.edge.camera import CameraError, CameraSource
+from terentiy.edge.frame_source import (
+    FrameReadResult,
+    FrameReadStatus,
+    FrameSource,
+    RecoverableFrameSourceError,
+)
 from terentiy.edge.media import (
     JpegEncoder,
     MlDiagnosticImageWriter,
@@ -22,6 +27,7 @@ from terentiy.edge.ml import FrameInput, MlAdapter, PersonDetectionResult
 from terentiy.edge.motion import MotionDetectionResult, MotionDetector
 from terentiy.edge.pose import PoseAdapter, PoseDetectionResult
 from terentiy.edge.state import AgentIdentity, AgentStateStore
+from terentiy.edge.tracking import PoseObservation, PoseTrackingComponents
 
 
 LOGGER = logging.getLogger(__name__)
@@ -57,25 +63,26 @@ class ImagePipeline:
 
 
 class EdgeAgent:
-    """Координирует камеру, регистрацию, ML-слой и связь с backend."""
+    """Координирует источник кадров, регистрацию, ML-слой и связь с backend."""
 
     def __init__(
-        self, config: AgentConfig, backend: BackendClient, camera: CameraSource,
+        self, config: AgentConfig, backend: BackendClient, frame_source: FrameSource,
         state_store: AgentStateStore, image_pipeline: ImagePipeline,
+        pose_tracking: PoseTrackingComponents | None = None,
     ) -> None:
         """Внедрить инфраструктуру, pipeline обработки кадра и сохранённую идентичность."""
         self.config = config
         self.backend = backend
-        self.camera = camera
+        self.frame_source = frame_source
         self.state_store = state_store
         self.image_pipeline = image_pipeline
+        self.pose_tracking = pose_tracking
         self.identity = state_store.load()
-        self.camera_connected = False
+        self.source_connected = False
         self.stream_active = False
         self.last_frame_at: str | None = None
         self._last_image_publish = 0.0
         self._last_heartbeat = 0.0
-        # Отдельное монотонное время исключает влияние смены системных часов на интервал 0,5 с.
         self._last_pose_detection = 0.0
 
     def ensure_registration(self) -> None:
@@ -99,28 +106,23 @@ class EdgeAgent:
             LOGGER.info("Agent activated | agent_id=%s | identity saved", self.identity.agent_id)
             return
 
-    def connect_camera(self) -> None:
-        """Открыть RTSP-поток и проверить получение первого кадра."""
-        LOGGER.info("Opening RTSP camera | camera_id=%s", self.config.camera_id)
-        if self.image_pipeline.motion_detector is not None:
-            self.image_pipeline.motion_detector.reset()
-        self.camera.connect()
-        self.camera_connected = True
-        received, _frame = self.camera.read()
-        self.stream_active = received
-        if not received:
-            self.camera.close()
-            self.camera_connected = False
-            raise CameraError("RTSP stream opened but the first frame was not decoded")
-        self.last_frame_at = now_iso()
-        frame_shape = getattr(_frame, "shape", None)
-        LOGGER.info("RTSP camera ready | camera_id=%s | first_frame_shape=%s", self.config.camera_id, frame_shape)
+    def connect_source(self) -> None:
+        """Открыть настроенный источник, не потребляя его первый кадр."""
+        LOGGER.info(
+            "Opening frame source | type=%s | camera_id=%s",
+            self.config.frame_source.type, self.config.camera_id,
+        )
+        self.frame_source.connect()
+        self.source_connected = True
+        self.stream_active = False
+        LOGGER.info("Frame source connected | type=%s", self.config.frame_source.type)
 
     def status_payload(self) -> dict[str, object]:
         """Сформировать контракт текущего технического состояния агента."""
         return {
             "reported_at": now_iso(), "agent_online": True,
-            "camera_connected": self.camera_connected, "stream_active": self.stream_active,
+            # Имя поля сохраняется ради совместимости существующего backend API.
+            "camera_connected": self.source_connected, "stream_active": self.stream_active,
             "ml_ready": self.image_pipeline.ml.ready, "queue_size": 0,
             "software_version": self.config.software_version,
             "model_version": self.image_pipeline.ml.model_version, "last_frame_at": self.last_frame_at,
@@ -178,8 +180,8 @@ class EdgeAgent:
         """Собрать читаемую однострочную запись всех координат для production-лога."""
         # Формат включает имя, координаты и confidence, чтобы лог был самодостаточным.
         return "; ".join(
-            "P{}[{}]".format(
-                person_index,
+            "T{}[{}]".format(
+                person.track_id if person.track_id is not None else f"?/{person_index}",
                 ", ".join(
                     f"{point.name}=({point.x:.1f},{point.y:.1f};{point.confidence:.2f})"
                     for point in person.keypoints
@@ -207,21 +209,17 @@ class EdgeAgent:
             LOGGER.exception("Pose diagnostic image save failed | error=%s", error)
             return None
 
-    def run_pose_detection(self, frame: object, captured_at: datetime) -> None:
-        """Распознать позу, опционально сохранить JPEG и записать связанный результат в лог."""
-        result = self.detect_pose(frame, captured_at)
-        # Ошибки уже залогированы ``detect_pose``; успешный пустой кадр не является ошибкой.
-        if result is None:
-            return
-        diagnostic_name = self.save_pose_diagnostic(frame, captured_at, result)
-        LOGGER.info(
-            "Pose detection complete | people=%s | keypoints=%s | diagnostic_image=%s",
-            len(result.people), self._format_pose_keypoints(result), diagnostic_name or "none",
-        )
+    def reset_pose_tracking(self) -> None:
+        """Сбросить ID и анализ истории, когда кадры больше не принадлежат одному потоку."""
+        if self.image_pipeline.pose is not None:
+            self.image_pipeline.pose.reset_tracking()
+        if self.pose_tracking is not None:
+            previous_session_id = self.pose_tracking.observations.start_new_session()
+            self.pose_tracking.repository.clear_session(previous_session_id)
 
     def is_pose_due(self, monotonic_now: float) -> bool:
         """Проверить расписание pose без чтения камеры и без зависимости от системных часов."""
-        # Отдельная проверка делает правило 0,5 с прозрачным и unit-testable.
+        # Отдельная проверка сохраняет расписание pose явным и удобным для unit-тестов.
         return (
             self.image_pipeline.pose is not None
             and monotonic_now - self._last_pose_detection >= self.config.pose.sample_interval_seconds
@@ -310,29 +308,36 @@ class EdgeAgent:
             "motion_content_base64": base64.b64encode(motion_jpeg).decode("ascii"),
         }
 
-    def _ensure_camera_connection(self) -> None:
-        """Подключить камеру, только если активного соединения ещё нет."""
-        if self.camera_connected:
+    def _ensure_source_connection(self) -> None:
+        """Подключить источник, только если он ещё не открыт."""
+        if self.source_connected:
             return
         try:
-            self.connect_camera()
-            LOGGER.info("Camera connected")
-        except Exception as error:
-            LOGGER.warning("Camera connection failed: %s", error)
+            self.connect_source()
+        except RecoverableFrameSourceError as error:
+            LOGGER.warning("Frame source connection failed: %s", error)
 
-    def read_camera_frame(self) -> object | None:
-        """Прочитать следующий кадр камеры либо отметить разрыв потока."""
-        if not self.camera_connected:
-            return None
-        received, frame = self.camera.read()
-        self.stream_active = received
-        if not received:
-            LOGGER.warning("Camera stream interrupted; reconnecting")
-            self.camera.close()
-            self.camera_connected = False
-            return None
+    def read_frame(self) -> FrameReadResult:
+        """Прочитать общий источник и обработать только его транспортное состояние."""
+        if not self.source_connected:
+            return FrameReadResult.temporary_unavailable()
+        result = self.frame_source.read()
+        self.stream_active = result.status is FrameReadStatus.FRAME
+        if result.status is FrameReadStatus.TEMPORARY_UNAVAILABLE:
+            LOGGER.warning("Frame source interrupted; reconnecting")
+            self.reset_pose_tracking()
+            self.frame_source.close()
+            self.source_connected = False
+            return result
+        if result.status is FrameReadStatus.EXHAUSTED:
+            self.source_connected = False
+            return result
+        if result.discontinuity:
+            if self.image_pipeline.motion_detector is not None:
+                self.image_pipeline.motion_detector.reset()
+            self.reset_pose_tracking()
         self.last_frame_at = now_iso()
-        return frame
+        return result
 
     def send_heartbeat(self) -> None:
         """Отправить heartbeat и записать ошибку недоступности backend."""
@@ -343,52 +348,130 @@ class EdgeAgent:
 
     def _wait_for_next_cycle(self) -> None:
         """Выдержать интервал опроса камеры перед следующей итерацией цикла."""
-        # Без pose сохраняем старую частоту цикла; с pose кадр проверяется не реже 0,5 с.
+        # После долгого inference не добавляем ещё одну полную паузу сверх pose-интервала.
         interval = self.config.motion.sample_interval_seconds
         if self.image_pipeline.pose is not None:
-            interval = min(interval, self.config.pose.sample_interval_seconds)
+            remaining_pose_delay = max(
+                0.0, self.config.pose.sample_interval_seconds - (time.monotonic() - self._last_pose_detection)
+            )
+            interval = min(interval, remaining_pose_delay)
         time.sleep(interval)
 
-    def run(self) -> None:
-        """Запустить регистрацию, чтение камеры, heartbeat и переподключение."""
-        self._ensure_camera_connection()
-        self.ensure_registration()
+    def create_pose_observations(
+        self, frame: object, captured_at: datetime, result: PoseDetectionResult,
+    ) -> list[PoseObservation]:
+        """Построить observation на каждого человека; пустой список означает отключённый tracking."""
+        if self.pose_tracking is None:
+            return []
+        return self.pose_tracking.observations.create(captured_at, frame, result)
+
+    def analyze_pose_observation(self, observation: PoseObservation) -> PoseObservation:
+        """Применить analyzer к observation, который сам получает историю нужного track_id."""
+        if self.pose_tracking is None:
+            raise RuntimeError("Pose tracking must be configured before observation analysis")
+        return replace(observation, analysis=self.pose_tracking.analyzer.analyze(observation))
+
+    def persist_pose_observation(self, observation: PoseObservation) -> None:
+        """Добавить observation в историю и append-only JSONL, не прерывая camera loop при ошибке диска."""
+        if self.pose_tracking is None:
+            raise RuntimeError("Pose tracking must be configured before observation persistence")
+        self.pose_tracking.repository.append(observation)
         try:
+            self.pose_tracking.sink.append(observation)
+        except OSError as error:
+            LOGGER.exception("Pose tracking observation save failed | error=%s", error)
+
+    def log_pose_detection(
+        self, result: PoseDetectionResult, observations: list[PoseObservation], diagnostic_name: str | None,
+    ) -> None:
+        """Записать одну итоговую строку pose-кадра после всех его побочных операций."""
+        LOGGER.info(
+            "Pose detection complete | raw_people=%s | people=%s | tracks=%s | inference_ms=%.1f | "
+            "keypoints=%s | diagnostic_image=%s",
+            result.raw_people_count, len(result.people), [item.track_id for item in observations],
+            result.inference_time_ms, self._format_pose_keypoints(result), diagnostic_name or "none",
+        )
+
+    def warn_if_pose_inference_is_slow(self, result: PoseDetectionResult) -> None:
+        """Предупредить, когда один pose inference уже дольше заданной частоты pose-кадров."""
+        interval_ms = self.config.pose.sample_interval_seconds * 1000
+        if result.inference_time_ms > interval_ms:
+            LOGGER.warning(
+                "Pose inference exceeds configured interval | inference_ms=%.1f | interval_ms=%.1f | "
+                "effect=some source frames will be skipped",
+                result.inference_time_ms, interval_ms,
+            )
+
+    def process_due_pose(self, frame: object | None, monotonic_now: float) -> None:
+        """Обработать позу, если пришёл кадр и подошло время следующей проверки."""
+        if frame is None or not self.is_pose_due(monotonic_now):
+            return
+        captured_at = datetime.now(timezone.utc)
+        pose_result = self.detect_pose(frame, captured_at)
+        self._last_pose_detection = monotonic_now
+        if pose_result is None:
+            return
+        self.warn_if_pose_inference_is_slow(pose_result)
+        observations = self.create_pose_observations(frame, captured_at, pose_result)
+        # Сейчас именно здесь идет детекция падения
+        for observation in observations:
+            analyzed_observation = self.analyze_pose_observation(observation)
+            self.persist_pose_observation(analyzed_observation)
+        diagnostic_name = self.save_pose_diagnostic(frame, captured_at, pose_result)
+        self.log_pose_detection(pose_result, observations, diagnostic_name)
+
+    def process_due_image_publish(self, frame: object | None, monotonic_now: float) -> None:
+        """Проанализировать и опубликовать кадр только при наступлении интервала backend-публикации."""
+        if frame is None or monotonic_now - self._last_image_publish < self.config.image_publish_interval_seconds:
+            return
+        captured_at = datetime.now(timezone.utc)
+        motion = self.detect_motion(frame)
+        detection = self.detect_people(frame, captured_at)
+        self._last_image_publish = monotonic_now
+        if detection is None:
+            return
+        person_jpeg = self.encode_person_image(frame, detection)
+        motion_jpeg = self.encode_motion_image(frame, motion)
+        self.save_person_diagnostic(person_jpeg, captured_at, detection)
+        self.save_motion_diagnostic(motion_jpeg, captured_at, motion)
+        payload = self.build_image_payload(captured_at, detection, motion, person_jpeg, motion_jpeg)
+        if self.publish_image(payload):
+            LOGGER.info(
+                "Analysis images uploaded | yolo_bytes=%s | motion_bytes=%s | people=%s | motion=%s",
+                len(person_jpeg), len(motion_jpeg), detection.person_count, motion.motion_present,
+            )
+
+    def process_due_heartbeat(self, monotonic_now: float) -> None:
+        """Отправить heartbeat при наступлении его независимого расписания."""
+        if monotonic_now - self._last_heartbeat < self.config.heartbeat_interval_seconds:
+            return
+        self.send_heartbeat()
+        self._last_heartbeat = monotonic_now
+
+    @staticmethod
+    def frame_from_read_result(read_result: FrameReadResult) -> object | None:
+        """Извлечь кадр только из успешного transport-результата."""
+        return read_result.frame if read_result.status is FrameReadStatus.FRAME else None
+
+    def run(self) -> None:
+        """Запустить регистрацию, чтение источника, heartbeat и переподключение."""
+        try:
+            self._ensure_source_connection()
+            self.ensure_registration()
             while True:
-                self._ensure_camera_connection()
-                frame = self.read_camera_frame()
+                self._ensure_source_connection()
+                read_result = self.read_frame()
+                if read_result.status is FrameReadStatus.EXHAUSTED:
+                    LOGGER.info("Frame source exhausted; agent run completed")
+                    break
+                frame = self.frame_from_read_result(read_result)
                 monotonic_now = time.monotonic()
-                # Pose живёт вне ветки публикации изображения и поэтому не зависит от backend.
-                if frame is not None and self.is_pose_due(monotonic_now):
-                    self.run_pose_detection(frame, datetime.now(timezone.utc))
-                    # Обновляем время даже при ошибке, чтобы не устроить цикл повторных ошибок.
-                    self._last_pose_detection = monotonic_now
-                if frame is not None and (
-                    monotonic_now - self._last_image_publish
-                    >= self.config.image_publish_interval_seconds
-                ):
-                    captured_at = datetime.now(timezone.utc)
-                    motion = self.detect_motion(frame)
-                    detection = self.detect_people(frame, captured_at)
-                    if detection is not None:
-                        person_jpeg = self.encode_person_image(frame, detection)
-                        motion_jpeg = self.encode_motion_image(frame, motion)
-                        self.save_person_diagnostic(person_jpeg, captured_at, detection)
-                        self.save_motion_diagnostic(motion_jpeg, captured_at, motion)
-                        payload = self.build_image_payload(
-                            captured_at, detection, motion, person_jpeg, motion_jpeg
-                        )
-                        if self.publish_image(payload):
-                            LOGGER.info(
-                                "Analysis images uploaded | yolo_bytes=%s | motion_bytes=%s | people=%s | motion=%s",
-                                len(person_jpeg), len(motion_jpeg), detection.person_count,
-                                motion.motion_present,
-                            )
-                    self._last_image_publish = monotonic_now
-                if monotonic_now - self._last_heartbeat >= self.config.heartbeat_interval_seconds:
-                    self.send_heartbeat()
-                    self._last_heartbeat = monotonic_now
+                self.process_due_pose(frame, monotonic_now)
+                self.process_due_image_publish(frame, monotonic_now)
+                self.process_due_heartbeat(monotonic_now)
                 self._wait_for_next_cycle()
         finally:
-            self.camera.close()
-            LOGGER.info("Agent stopped; RTSP camera closed")
+            self.frame_source.close()
+            self.source_connected = False
+            self.stream_active = False
+            LOGGER.info("Agent stopped; frame source closed")

@@ -1,5 +1,11 @@
 [logging]
 level = "INFO"
+# На рабочем агенте журнал обычно пишется только в файл.
+console = false
+file_path = "../var/logs/agent.log"
+# При достижении лимита agent.log становится agent.log.1; храним N резервных файлов.
+max_bytes = 10485760
+backup_count = 5
 
 [agent]
 server_url = "http://127.0.0.1:8080"
@@ -11,6 +17,13 @@ installation_code = "TEST-INSTALLATION-CODE-001"
 heartbeat_interval_seconds = 5
 image_publish_interval_seconds = 5
 registration_poll_seconds = 2
+
+[agent.frame_source]
+# "camera" читает RTSP; "video_directory" последовательно эмулирует камеру видеофрагментами.
+type = "camera"
+
+[agent.video_directory]
+path = "../var/video-fragments"
 
 [agent.camera]
 rtsp_url = "${TERENTIY_RTSP_URL:-}"
@@ -44,9 +57,8 @@ dilation_iterations = 2
 # - "ultralytics": weights = путь к YOLO pose .pt (использует weights, confidence_threshold, iou_threshold, image_size, device).
 # - "mediapipe": weights = pose_landmarker_*.task (использует mediapipe_* и общие keypoint/min-span пороги).
 # - "onnx_rtmpose": RTMDet/YOLO person detector + RTMPose (использует onnx_person_detector, onnx_detector_weights, onnx_pose_weights).
-# - "mmpose": экспериментальный PyTorch/OpenMMLab backend (использует mmpose_* и device).
 provider = "ultralytics"
-# Поле weights читают только ultralytics и mediapipe; для onnx_* и mmpose оно не используется.
+# Поле weights читают только ultralytics и mediapipe; для onnx_* оно не используется.
 weights = "../yolo26n-pose.pt"
 confidence_threshold = 0.15
 # Не рисовать и не логировать отдельные точки с confidence ниже этого порога.
@@ -54,7 +66,7 @@ keypoint_confidence_threshold = 0.25
 iou_threshold = 0.45
 # Используют только ultralytics и onnx_rtmpose.
 image_size = 640
-# Используется только ultralytics и mmpose; "auto" выбирает доступный accelerator.
+# Используется только ultralytics; "auto" выбирает доступный accelerator.
 device = "auto"
 # Координаты позы снимаются независимо от motion и публикации на сервер.
 sample_interval_seconds = 0.5
@@ -70,13 +82,12 @@ mediapipe_num_poses = 1
 mediapipe_min_pose_detection_confidence = 0.5
 mediapipe_min_pose_presence_confidence = 0.5
 mediapipe_min_tracking_confidence = 0.5
-# Только provider = "mmpose": alias/config pose и необязательные локальные checkpoint-ы.
-# ``human`` выбирает стандартную связку RTMPose + person detector из MMPose.
-mmpose_pose2d = "human"
-# Можно указать локальные пути к custom config/checkpoint вместо alias и пустой строки.
-mmpose_pose2d_weights = ""
-mmpose_detector = ""
-mmpose_detector_weights = ""
+# Только provider = "ultralytics": присваивать pose-людям стабильный ID между кадрами.
+tracking_enabled = false
+tracking_tracker = "bytetrack.yaml"
+# История нужна локальному analyzer-у; в JSONL сохраняются observations без изображений.
+tracking_history_seconds = 15
+tracking_observations_directory = "../var/pose-observations"
 # Только provider = "onnx_rtmpose". Допустимые detector-типы: "yolo" или "rtmdet".
 onnx_person_detector = "rtmdet"
 onnx_detector_weights = "../rtmdet-m-person.onnx"

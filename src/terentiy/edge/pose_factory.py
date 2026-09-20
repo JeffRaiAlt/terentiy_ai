@@ -6,7 +6,6 @@ from terentiy.common.config import PoseConfig
 from terentiy.ml.model import (
     MediaPipePoseLandmarkerModel,
     OnnxRtmPoseDetectionModel,
-    MMPoseModel,
     PoseDetectionModel,
     UltralyticsYoloPoseDetectionModel,
 )
@@ -24,18 +23,17 @@ class PoseModelFactory:
             return UltralyticsYoloPoseDetectionModel(
                 weights=config.weights,
                 confidence_threshold=config.confidence_threshold,
-                keypoint_confidence_threshold=config.keypoint_confidence_threshold,
                 iou_threshold=config.iou_threshold,
                 image_size=config.image_size,
                 device=config.device,
-                min_keypoint_span_pixels=config.min_keypoint_span_pixels,
+                # ID приходит от общего person tracker-а; pose-модель не ведёт свой ByteTrack.
+                tracking_enabled=False,
+                tracking_tracker=config.tracking_tracker,
             )
         if provider == "mediapipe":
             return MediaPipePoseLandmarkerModel(
                 # В этом backend-е ``weights`` хранит путь к MediaPipe ``.task`` bundle.
                 model_path=config.weights,
-                keypoint_confidence_threshold=config.keypoint_confidence_threshold,
-                min_keypoint_span_pixels=config.min_keypoint_span_pixels,
                 num_poses=config.mediapipe_num_poses,
                 min_pose_detection_confidence=config.mediapipe_min_pose_detection_confidence,
                 min_pose_presence_confidence=config.mediapipe_min_pose_presence_confidence,
@@ -45,19 +43,7 @@ class PoseModelFactory:
             return OnnxRtmPoseDetectionModel(
                 detector_path=config.onnx_detector_weights, pose_path=config.onnx_pose_weights, detector_type=config.onnx_person_detector,
                 confidence_threshold=config.confidence_threshold,
-                keypoint_confidence_threshold=config.keypoint_confidence_threshold,
-                image_size=config.image_size, min_keypoint_span_pixels=config.min_keypoint_span_pixels,
-            )
-        # MMPose оставлен в исходниках как документированный эксперимент; в рабочем TOML он отключён.
-        if provider == "mmpose":
-            return MMPoseModel(
-                pose2d=config.mmpose_pose2d,
-                pose2d_weights=config.mmpose_pose2d_weights,
-                detector=config.mmpose_detector,
-                detector_weights=config.mmpose_detector_weights,
-                device=config.device,
-                keypoint_confidence_threshold=config.keypoint_confidence_threshold,
-                min_keypoint_span_pixels=config.min_keypoint_span_pixels,
+                image_size=config.image_size,
             )
         # Ошибка startup лучше молчаливого запуска не того backend-а.
         raise ValueError(

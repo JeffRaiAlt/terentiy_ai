@@ -8,18 +8,26 @@ from terentiy.common.config import AgentConfig, LoggingConfig
 from terentiy.common.logging import configure_logging
 from terentiy.edge.agent import EdgeAgent, ImagePipeline
 from terentiy.edge.backend import BackendClient
-from terentiy.edge.camera import OpenCvRtspCamera
+from terentiy.edge.frame_source_factory import create_frame_source
 from terentiy.edge.media import (
     JpegEncoder, MlDiagnosticImageWriter, MotionDiagnosticImageWriter,
     PoseDiagnosticImageWriter,
 )
 from terentiy.edge.ml import ModelMlAdapter
 from terentiy.edge.motion import MotionDetector
-from terentiy.edge.pose import ModelPoseAdapter
+from terentiy.edge.pose import ModelPoseAdapter, TopDownPoseAdapter
 from terentiy.edge.pose_factory import PoseModelFactory
+from terentiy.edge.person_factory import create_person_detector
 from terentiy.edge.state import AgentStateStore
-from terentiy.ml.model import UltralyticsYoloPersonDetectionModel
+from terentiy.edge.tracking import (
+    InMemoryTrackObservationRepository,
+    JsonlTrackingSink,
+    LocalFallAnalyzer,
+    PoseObservationFactory,
+    PoseTrackingComponents,
+)
 from terentiy.motion.model import OpenCvFrameDifferenceMotionModel
+from terentiy.pose_rules import KeypointConfidenceRule, MinimumKeypointSpanRule, PoseRuleEngine
 
 
 def _log_model_configuration(logger: logging.Logger, config: AgentConfig) -> None:
@@ -46,13 +54,18 @@ def _log_model_configuration(logger: logging.Logger, config: AgentConfig) -> Non
 
 def run(config_path: str | Path = "config/agent.toml") -> None:
     """Run the edge agent with an explicit config path."""
-    configure_logging("AGENT", LoggingConfig.from_file(config_path).level)
+    logging_config = LoggingConfig.from_file(config_path)
+    configure_logging(
+        "AGENT", logging_config.level, console=logging_config.console,
+        file_path=logging_config.file_path, max_bytes=logging_config.max_bytes,
+        backup_count=logging_config.backup_count,
+    )
     config = AgentConfig.from_file(config_path)
     logger = logging.getLogger(__name__)
     logger.info(
-        "Agent starting | name=%s | camera=%s | backend=%s | publish_every=%ss",
-        config.agent_name, config.camera_id, config.server_url,
-        config.image_publish_interval_seconds,
+        "Agent starting | name=%s | camera=%s | source=%s | backend=%s | publish_every=%ss",
+        config.agent_name, config.camera_id, config.frame_source.type,
+        config.server_url, config.image_publish_interval_seconds,
     )
     _log_model_configuration(logger, config)
     logger.info("ML diagnostic images | directory=%s", config.ml.diagnostic_image_directory)
@@ -64,24 +77,33 @@ def run(config_path: str | Path = "config/agent.toml") -> None:
         config.pose.diagnostic_image_directory, config.pose.diagnostic_max_images,
     )
     logger.info(
+        "Pose tracking | enabled=%s | tracker=%s | history_seconds=%s | observations=%s",
+        config.pose.tracking_enabled, config.pose.tracking_tracker,
+        config.pose.tracking_history_seconds, config.pose.tracking_observations_directory,
+    )
+    logger.info(
         "Motion configuration | sample_every=%ss | width=%s | pixel_threshold=%s | min_area_ratio=%.4f",
         config.motion.sample_interval_seconds, config.motion.processing_width,
         config.motion.pixel_threshold, config.motion.min_area_ratio,
     )
-    model = UltralyticsYoloPersonDetectionModel(
-        weights=config.ml.weights,
-        confidence_threshold=config.ml.confidence_threshold,
-        iou_threshold=config.ml.iou_threshold,
-        image_size=config.ml.image_size,
-        device=config.ml.device,
-    )
+    model = create_person_detector(config.ml)
+    person_adapter = ModelMlAdapter(model)
     # Фабрика подменяет только ML backend; person/motion и edge orchestration не меняются.
     pose_model = PoseModelFactory.create(config.pose)
+    pose_tracking = None
+    if config.pose.tracking_enabled:
+        rules_path = Path(config_path).resolve().parent / "fall-rules.toml"
+        repository = InMemoryTrackObservationRepository(config.pose.tracking_history_seconds)
+        fall_analyzer = LocalFallAnalyzer(repository, rules_path)
+        pose_tracking = PoseTrackingComponents(
+            PoseObservationFactory(config.camera_id), repository, fall_analyzer,
+            JsonlTrackingSink(config.pose.tracking_observations_directory),
+        )
     agent = EdgeAgent(
-        config, BackendClient(config.server_url), OpenCvRtspCamera(config.camera),
+        config, BackendClient(config.server_url), create_frame_source(config),
         AgentStateStore(config.state_path),
         ImagePipeline(
-            ml=ModelMlAdapter(model),
+            ml=person_adapter,
             encoder=JpegEncoder(),
             diagnostic_writer=MlDiagnosticImageWriter(config.ml.diagnostic_image_directory),
             motion_detector=MotionDetector(OpenCvFrameDifferenceMotionModel(config.motion)),
@@ -95,8 +117,18 @@ def run(config_path: str | Path = "config/agent.toml") -> None:
                 )
                 if config.pose.diagnostic_enabled else None
             ),
-            pose=ModelPoseAdapter(pose_model),
+            pose=TopDownPoseAdapter(
+                person_adapter,
+                ModelPoseAdapter(
+                    pose_model,
+                    PoseRuleEngine((
+                        KeypointConfidenceRule(config.pose.keypoint_confidence_threshold),
+                        MinimumKeypointSpanRule(config.pose.min_keypoint_span_pixels),
+                    )),
+                ),
+            ),
         ),
+        pose_tracking=pose_tracking,
     )
     try:
         agent.run()

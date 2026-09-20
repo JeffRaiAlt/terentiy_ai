@@ -20,6 +20,15 @@ class ConfigurationTest(unittest.TestCase):
             path.write_text('[logging]\nlevel = "debug"\n', encoding="utf-8")
             self.assertEqual("DEBUG", LoggingConfig.from_file(path).level)
 
+            path.write_text(
+                '[logging]\nconsole = false\nfile_path = "logs/agent.log"\nmax_bytes = 100\nbackup_count = 2\n',
+                encoding="utf-8",
+            )
+            logging_config = LoggingConfig.from_file(path)
+            self.assertFalse(logging_config.console)
+            self.assertEqual((Path(directory) / "logs" / "agent.log").resolve(), logging_config.file_path)
+            self.assertEqual((100, 2), (logging_config.max_bytes, logging_config.backup_count))
+
     def test_environment_expansion_and_empty_default(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.toml"
@@ -67,12 +76,20 @@ mediapipe_num_poses = 1
 mediapipe_min_pose_detection_confidence = 0.5
 mediapipe_min_pose_presence_confidence = 0.5
 mediapipe_min_tracking_confidence = 0.5
-mmpose_pose2d = "human"
-mmpose_pose2d_weights = ""
-mmpose_detector = ""
-mmpose_detector_weights = ""
 ''', encoding="utf-8")
-            self.assertEqual("agent", AgentConfig.from_file(path).agent_name)
+            default_config = AgentConfig.from_file(path)
+            self.assertEqual("agent", default_config.agent_name)
+            self.assertEqual("camera", default_config.frame_source.type)
+
+            path.write_text(path.read_text(encoding="utf-8") + '''
+[agent.frame_source]
+type = "video_directory"
+[agent.video_directory]
+path = "videos"
+''', encoding="utf-8")
+            video_config = AgentConfig.from_file(path)
+            self.assertEqual("video_directory", video_config.frame_source.type)
+            self.assertEqual((Path(directory) / "videos").resolve(), video_config.video_directory.path)
 
 
 class StateStoreTest(unittest.TestCase):

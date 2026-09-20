@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from terentiy.common.config import CameraConfig
 from terentiy.edge.camera import OpenCvRtspCamera
+from terentiy.edge.frame_source import FrameReadStatus
 
 
 class FakeFrame:
@@ -63,17 +64,21 @@ class RtspLatestFrameReaderTest(unittest.TestCase):
                 rtsp_url="rtsp://camera/stream", open_timeout_ms=100, read_timeout_ms=100,
             ))
             camera.connect()
-            first_received, first = camera.read()
+            first_result = camera.read()
             time.sleep(0.04)
-            second_received, second = camera.read()
+            second_result = camera.read()
             camera.close()
 
-        self.assertTrue(first_received)
-        self.assertTrue(second_received)
+        first = first_result.frame
+        second = second_result.frame
+        self.assertIs(first_result.status, FrameReadStatus.FRAME)
+        self.assertIs(second_result.status, FrameReadStatus.FRAME)
+        self.assertTrue(first_result.discontinuity)
+        self.assertFalse(second_result.discontinuity)
         self.assertIsInstance(first, FakeFrame)
         self.assertIsInstance(second, FakeFrame)
         self.assertGreater(second.sequence, first.sequence + 5)
-        self.assertEqual((False, None), camera.read())
+        self.assertIs(camera.read().status, FrameReadStatus.TEMPORARY_UNAVAILABLE)
 
 
 if __name__ == "__main__":

@@ -146,6 +146,15 @@ class MotionDiagnosticImageWriter:
 class PoseJpegEncoder:
     """Создаёт кадр с номерами keypoints и крупной легендой в правой колонке."""
 
+    SKELETON_EDGES = (
+        ("left_shoulder", "right_shoulder"), ("left_shoulder", "left_elbow"),
+        ("left_elbow", "left_wrist"), ("right_shoulder", "right_elbow"),
+        ("right_elbow", "right_wrist"), ("left_shoulder", "left_hip"),
+        ("right_shoulder", "right_hip"), ("left_hip", "right_hip"),
+        ("left_hip", "left_knee"), ("left_knee", "left_ankle"),
+        ("right_hip", "right_knee"), ("right_knee", "right_ankle"),
+    )
+
     def __init__(self, quality: int = 85) -> None:
         """Проверить качество будущего JPEG один раз при создании кодировщика."""
         if not 1 <= quality <= 100:
@@ -178,14 +187,28 @@ class PoseJpegEncoder:
         image = np.full((image_height, frame.shape[1] + legend_width, 3), 255, dtype=frame.dtype)
         # Копируем исходное изображение только в левую часть диагностического JPEG.
         image[:frame.shape[0], :frame.shape[1]] = frame
-        # Top-down ONNX pipeline рисует bbox, переданный RTMPose, для ручной проверки crop-а.
+        # Рамки person detector-а показываем даже если pose не вернула ни одной точки.
+        for person in result.person_boxes:
+            x1, y1, x2, y2 = (round(value) for value in person.bbox_xyxy)
+            cv2.rectangle(image, (x1, y1), (x2, y2), (255, 0, 255), 3)
+            label = f"track #{person.track_id}" if person.track_id is not None else "person"
+            cv2.putText(image, label, (x1, max(28, y1 - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 0, 255), 2, cv2.LINE_AA)
+        # Для не-top-down provider-ов сохраняем его собственный bbox как fallback диагностики.
         for person_index, person in enumerate(result.people, start=1):
-            if person.bbox_xyxy is None:
+            if person.bbox_xyxy is None or result.person_boxes:
                 continue
             x1, y1, x2, y2 = (round(value) for value in person.bbox_xyxy)
             cv2.rectangle(image, (x1, y1), (x2, y2), (255, 0, 255), 3)
-            cv2.putText(image, f"P{person_index} detector bbox", (x1, max(28, y1 - 10)),
+            label = f"track #{person.track_id}" if person.track_id is not None else f"P{person_index}"
+            cv2.putText(image, label, (x1, max(28, y1 - 10)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 0, 255), 2, cv2.LINE_AA)
+            points_by_name = {point.name: point for point in person.keypoints}
+            for start, end in self.SKELETON_EDGES:
+                start_point, end_point = points_by_name.get(start), points_by_name.get(end)
+                if start_point is not None and end_point is not None:
+                    cv2.line(image, (round(start_point.x), round(start_point.y)),
+                             (round(end_point.x), round(end_point.y)), (0, 220, 255), 2, cv2.LINE_AA)
         # Серый фон под незаполненной нижней частью кадра отделяет её от белой легенды.
         if image_height > frame.shape[0]:
             image[frame.shape[0]:, :frame.shape[1]] = (245, 245, 245)

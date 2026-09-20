@@ -81,13 +81,31 @@ class LoggingConfig:
     """Общие настройки наглядного журнала всех локальных компонентов."""
 
     level: str = "INFO"
+    console: bool = True
+    file_path: Path | None = None
+    max_bytes: int = 5 * 1024 * 1024
+    backup_count: int = 3
 
     @classmethod
     def from_file(cls, path: str | Path) -> "LoggingConfig":
         """Прочитать необязательную секцию ``[logging]`` с безопасным default."""
-        with Path(path).open("rb") as file:
+        config_path = Path(path).resolve()
+        with config_path.open("rb") as file:
             data = tomllib.load(file).get("logging", {})
-        return cls(level=str(data.get("level", "INFO")).upper())
+        file_value = str(data.get("file_path", "")).strip()
+        max_bytes = int(data.get("max_bytes", 5 * 1024 * 1024))
+        backup_count = int(data.get("backup_count", 3))
+        if max_bytes <= 0:
+            raise ValueError("logging.max_bytes must be positive")
+        if backup_count < 0:
+            raise ValueError("logging.backup_count must not be negative")
+        return cls(
+            level=str(data.get("level", "INFO")).upper(),
+            console=bool(data.get("console", True)),
+            file_path=_resolve_config_path(config_path, file_value) if file_value else None,
+            max_bytes=max_bytes,
+            backup_count=backup_count,
+        )
 
 
 @dataclass(frozen=True)
@@ -100,9 +118,24 @@ class CameraConfig:
 
 
 @dataclass(frozen=True)
+class FrameSourceConfig:
+    """Выбор реализации источника кадров для edge-агента."""
+
+    type: str = "camera"
+
+
+@dataclass(frozen=True)
+class VideoDirectoryConfig:
+    """Настройки конечного источника видеофрагментов."""
+
+    path: Path = Path()
+
+
+@dataclass(frozen=True)
 class MlConfig:
     """Настройки локального YOLO-инференса только для класса person."""
 
+    provider: str = "ultralytics"
     weights: str = "yolo26m.pt"
     confidence_threshold: float = 0.25
     iou_threshold: float = 0.45
@@ -158,14 +191,14 @@ class PoseConfig:
     mediapipe_min_pose_detection_confidence: float = 0.5
     mediapipe_min_pose_presence_confidence: float = 0.5
     mediapipe_min_tracking_confidence: float = 0.5
-    # Alias, имя модели или путь к pose-конфигурации MMPose; ``human`` — RTMPose preset.
-    mmpose_pose2d: str = "human"
-    # Пустое значение разрешает MMPose подобрать checkpoint по alias; путь задаётся при custom-модели.
-    mmpose_pose2d_weights: str = ""
-    # Пустое значение даёт MMPose выбрать detector, совместимый с pose preset.
-    mmpose_detector: str = ""
-    # Локальный checkpoint detector-а требуется только при явно заданном custom detector-е.
-    mmpose_detector_weights: str = ""
+    # Связывать pose одного человека между соседними кадрами и присваивать track_id.
+    tracking_enabled: bool = False
+    # Имя встроенной конфигурации Ultralytics tracker-а либо путь к пользовательскому YAML.
+    tracking_tracker: str = "bytetrack.yaml"
+    # Ограничивает in-memory историю одного track_id для локального analyzer-а.
+    tracking_history_seconds: float = 15.0
+    # JSONL без изображений: заготовка для будущей отправки observations на backend.
+    tracking_observations_directory: Path = Path("var/pose-observations")
     # ONNX runtime-пайплайн: person detector выдаёт bbox, RTMPose выдаёт keypoints внутри bbox.
     onnx_detector_weights: str = "yolo26m.onnx"
     onnx_pose_weights: str = "models/rtmpose-t/end2end.onnx"
@@ -188,13 +221,31 @@ class AgentConfig:
     ml: MlConfig = field(default_factory=MlConfig)
     motion: MotionConfig = field(default_factory=MotionConfig)
     pose: PoseConfig = field(default_factory=PoseConfig)
+    frame_source: FrameSourceConfig = field(default_factory=FrameSourceConfig)
+    video_directory: VideoDirectoryConfig = field(default_factory=VideoDirectoryConfig)
 
     @classmethod
     def from_file(cls, path: str | Path) -> "AgentConfig":
         """Создать настройки агента и камеры из секции ``[agent]``."""
         config_path = Path(path).resolve()
         data = _load_section(path, "agent")
-        camera = data["camera"]
+        camera = data.get("camera", {})
+        frame_source_data = data.get("frame_source", {})
+        frame_source_type = str(frame_source_data.get("type", "camera")).strip().lower()
+        if frame_source_type not in {"camera", "video_directory"}:
+            raise ValueError(
+                "agent.frame_source.type must be 'camera' or 'video_directory'"
+            )
+        video_directory_data = data.get("video_directory", {})
+        video_directory_value = str(video_directory_data.get("path", "")).strip()
+        if frame_source_type == "video_directory" and not video_directory_value:
+            raise ValueError(
+                "agent.video_directory.path is required for video_directory source"
+            )
+        video_directory_path = (
+            _resolve_config_path(config_path, video_directory_value)
+            if video_directory_value else Path()
+        )
         ml = data.get("ml", {})
         motion = data.get("motion", {})
         pose = data["pose"]
@@ -219,7 +270,10 @@ class AgentConfig:
                 open_timeout_ms=int(camera.get("open_timeout_ms", 5000)),
                 read_timeout_ms=int(camera.get("read_timeout_ms", 5000)),
             ),
+            frame_source=FrameSourceConfig(type=frame_source_type),
+            video_directory=VideoDirectoryConfig(path=video_directory_path),
             ml=MlConfig(
+                provider=str(ml.get("provider", "ultralytics")),
                 weights=str(weights),
                 confidence_threshold=float(ml.get("confidence_threshold", 0.25)),
                 iou_threshold=float(ml.get("iou_threshold", 0.45)),
@@ -257,10 +311,12 @@ class AgentConfig:
                     pose["mediapipe_min_pose_presence_confidence"]
                 ),
                 mediapipe_min_tracking_confidence=float(pose["mediapipe_min_tracking_confidence"]),
-                mmpose_pose2d=str(pose["mmpose_pose2d"]),
-                mmpose_pose2d_weights=str(pose["mmpose_pose2d_weights"]),
-                mmpose_detector=str(pose["mmpose_detector"]),
-                mmpose_detector_weights=str(pose["mmpose_detector_weights"]),
+                tracking_enabled=bool(pose.get("tracking_enabled", False)),
+                tracking_tracker=str(pose.get("tracking_tracker", "bytetrack.yaml")),
+                tracking_history_seconds=float(pose.get("tracking_history_seconds", 15.0)),
+                tracking_observations_directory=_resolve_config_path(
+                    config_path, pose.get("tracking_observations_directory", "var/pose-observations")
+                ),
                 onnx_detector_weights=str(_resolve_config_path(config_path, pose.get("onnx_detector_weights", "yolo26m.onnx"))),
                 onnx_pose_weights=str(_resolve_config_path(config_path, pose.get("onnx_pose_weights", "models/rtmpose-t/end2end.onnx"))),
                 onnx_person_detector=str(pose.get("onnx_person_detector", "yolo")),

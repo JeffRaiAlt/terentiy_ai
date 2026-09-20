@@ -35,8 +35,7 @@ backend выполняется через `agent.pose.provider`, не меняя
 |---|---|---|---|
 | `ultralytics` | YOLO26 Pose, локальные `.pt`, COCO body-17 | Реализован end-to-end inference, преобразование bbox и keypoints, выбор CPU/CUDA и диагностическая отрисовка. Простая интеграция, но результат зависит от качества полной pose-детекции кадра и требует фильтрации ложных узких скелетов. | Поддерживается как сменный backend. |
 | `mediapipe` | Pose Landmarker Lite, Full и Heavy, локальные `.task`, 33 landmarks | Реализован IMAGE inference, перевод нормализованных landmarks в пиксели и отдельные пороги detection, presence и tracking. `.task` проверяется до загрузки, чтобы ошибочный путь или YOLO-веса не приводили к неуправляемой ошибке MediaPipe. | Поддерживается как сменный backend. |
-| `mmpose` | `MMPoseInferencer`, top-down pose + detector | Проверен адаптер конфигурации и преобразование prediction/metadata в именованные keypoints. Полный OpenMMLab runtime оказался неудобен для рабочего Windows-окружения: его зависимости конфликтовали с выбранным NumPy 2 ABI. | Реализация сохранена как документированный эксперимент, но зависимость исключена из production-окружения. |
-| `onnx_rtmpose` | RTMDet-M или YOLO person ONNX → RTMPose-T SimCC ONNX, COCO body-17 | Две стадии работают через `onnxruntime-gpu` с CPU fallback. Bbox детектора расширяется, crop приводится к входу RTMPose, SimCC-выход переводится обратно в координаты исходного кадра. Контур не требует MMPose/MMCV во время работы. | Принят как текущий локальный baseline и выбран в `agent.toml`. |
+| `onnx_rtmpose` | RTMDet-M или YOLO person ONNX → RTMPose-T SimCC ONNX, COCO body-17 | Две стадии работают через `onnxruntime-gpu` с CPU fallback. Bbox детектора расширяется, crop приводится к входу RTMPose, SimCC-выход переводится обратно в координаты исходного кадра. | Принят как текущий локальный baseline и выбран в `agent.toml`. |
 
 Все сохранённые провайдеры приводятся к одному `PoseDetectionResult`, поэтому
 логирование, расписание запуска и диагностический JPEG не зависят от конкретной
@@ -55,8 +54,11 @@ backend выполняется через `agent.pose.provider`, не меняя
 и схемы keypoints изолированы внутри моделей, а edge-агент работает с единым
 результатом. Для текущего окружения наиболее практичной оказалась явная
 top-down связка person detector + RTMPose в ONNX Runtime. Ultralytics и
-MediaPipe остаются доступными сравнительными реализациями; MMPose отделён от
-production-зависимостей; DETRPose и Sapiens2 в поддерживаемый набор не входят.
+MediaPipe остаётся доступной сравнительной реализацией; DETRPose и Sapiens2 в
+поддерживаемый набор не входят.
 
 Текущие параметры и назначение полей каждого сохранённого provider описаны в
 [`config/agent.example.toml`](../../../config/agent.example.toml).
+
+План будущего эксперимента с pose-последовательностями, rule-based baseline и
+LSTM зафиксирован в [pose-lstm-experiment.md](pose-lstm-experiment.md).

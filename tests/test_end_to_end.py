@@ -14,7 +14,7 @@ from terentiy.common.config import AgentConfig, CameraConfig
 from terentiy.common.http_client import ApiError
 from terentiy.edge.agent import EdgeAgent, ImagePipeline
 from terentiy.edge.backend import BackendClient
-from terentiy.edge.camera import CameraSource
+from terentiy.edge.frame_source import FrameReadResult, FrameSource
 from terentiy.edge.media import (
     JpegEncoder,
     MlDiagnosticImageWriter,
@@ -35,7 +35,7 @@ from terentiy.server.installation_codes import Installation, InstallationCodeReg
 from terentiy.server.service import TerentiyService
 
 
-class FakeCamera(CameraSource):
+class FakeCamera(FrameSource):
     """Test-only camera double; production supports RTSP only."""
 
     def __init__(self) -> None:
@@ -44,8 +44,11 @@ class FakeCamera(CameraSource):
     def connect(self) -> None:
         self.connected = True
 
-    def read(self) -> tuple[bool, object | None]:
-        return self.connected, object() if self.connected else None
+    def read(self) -> FrameReadResult:
+        return (
+            FrameReadResult.available(object(), discontinuity=True)
+            if self.connected else FrameReadResult.temporary_unavailable()
+        )
 
     def close(self) -> None:
         self.connected = False
@@ -146,7 +149,8 @@ class EndToEndTest(unittest.TestCase):
             ),
             edge, FakeCamera(), state_store, ImagePipeline(DisabledMlAdapter(), FakeJpegEncoder()),
         )
-        agent.connect_camera()
+        agent.connect_source()
+        agent.read_frame()
         agent.heartbeat()
         agents = mobile.agents()
         self.assertEqual(1, len(agents))
@@ -166,7 +170,8 @@ class EndToEndTest(unittest.TestCase):
                 motion_diagnostic_writer=MotionDiagnosticImageWriter(diagnostic_directory),
             ),
         )
-        ready_agent.connect_camera()
+        ready_agent.connect_source()
+        ready_agent.read_frame()
         ready_agent.heartbeat()
         frame = object()
         captured_at = datetime.now(timezone.utc)

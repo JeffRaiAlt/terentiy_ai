@@ -1,38 +1,26 @@
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
 import logging
 import threading
 import time
 from typing import Any
 
 from terentiy.common.config import CameraConfig
+from terentiy.edge.frame_source import (
+    FrameReadResult,
+    FrameSource,
+    RecoverableFrameSourceError,
+)
 
 
 LOGGER = logging.getLogger(__name__)
 
 
-class CameraError(RuntimeError):
+class CameraError(RecoverableFrameSourceError):
     """Ошибка подключения к камере или получения RTSP-потока."""
 
 
-class CameraSource(ABC):
-    """Интерфейс источника кадров, используемый основным циклом агента."""
-
-    @abstractmethod
-    def connect(self) -> None:
-        """Открыть соединение с камерой и подготовить декодирование кадров."""
-
-    @abstractmethod
-    def read(self) -> tuple[bool, Any | None]:
-        """Получить следующий кадр и признак успешного декодирования."""
-
-    @abstractmethod
-    def close(self) -> None:
-        """Освободить соединение и связанные с декодером ресурсы."""
-
-
-class OpenCvRtspCamera(CameraSource):
+class OpenCvRtspCamera(FrameSource):
     """Постоянно читает RTSP и предоставляет только самый свежий кадр."""
 
     def __init__(self, config: CameraConfig) -> None:
@@ -47,6 +35,7 @@ class OpenCvRtspCamera(CameraSource):
         self._latest_frame_monotonic: float | None = None
         self._latest_sequence = 0
         self._reader_running = False
+        self._first_delivery_pending = False
 
     def connect(self) -> None:
         """Открыть RTSP и запустить непрерывное вычитывание кадров в фоне."""
@@ -75,6 +64,7 @@ class OpenCvRtspCamera(CameraSource):
             self._latest_frame_monotonic = None
             self._latest_sequence = 0
             self._reader_running = True
+            self._first_delivery_pending = True
             self._stop_event.clear()
             self._first_frame_event.clear()
 
@@ -95,7 +85,7 @@ class OpenCvRtspCamera(CameraSource):
             raise CameraError("RTSP stream opened but the first frame was not decoded")
         LOGGER.info("RTSP background reader started")
 
-    def read(self) -> tuple[bool, Any | None]:
+    def read(self) -> FrameReadResult:
         """Вернуть копию последнего свежего кадра, не читая очередь RTSP."""
         with self._state_lock:
             if (
@@ -103,19 +93,21 @@ class OpenCvRtspCamera(CameraSource):
                 or self._latest_frame is None
                 or self._latest_frame_monotonic is None
             ):
-                return False, None
+                return FrameReadResult.temporary_unavailable()
             age_seconds = time.monotonic() - self._latest_frame_monotonic
             maximum_age_seconds = max(self._config.read_timeout_ms / 1000, 0.1)
             if age_seconds > maximum_age_seconds:
                 LOGGER.warning("Latest RTSP frame is stale | age_seconds=%.2f", age_seconds)
-                return False, None
+                return FrameReadResult.temporary_unavailable()
             frame = self._latest_frame.copy()
             sequence = self._latest_sequence
+            discontinuity = self._first_delivery_pending
+            self._first_delivery_pending = False
         LOGGER.info(
             "Latest RTSP frame selected | sequence=%s | age_ms=%.1f",
             sequence, age_seconds * 1000,
         )
-        return True, frame
+        return FrameReadResult.available(frame, discontinuity=discontinuity)
 
     def close(self) -> None:
         """Остановить reader, освободить FFmpeg и удалить сохранённый кадр."""
@@ -134,6 +126,7 @@ class OpenCvRtspCamera(CameraSource):
             self._latest_frame = None
             self._latest_frame_monotonic = None
             self._reader_running = False
+            self._first_delivery_pending = False
 
     def _read_continuously(self) -> None:
         """Непрерывно опустошать FFmpeg-очередь, заменяя предыдущий кадр новым."""

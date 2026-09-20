@@ -35,6 +35,33 @@ class LoggingConfigurationTest(unittest.TestCase):
                 root.handlers.extend(previous_handlers)
                 root.setLevel(previous_level)
 
+    def test_file_log_rotates_at_configured_size(self) -> None:
+        """RotatingFileHandler создаёт резервный файл до бесконечного роста журнала."""
+        root = logging.getLogger()
+        previous_handlers = root.handlers[:]
+        previous_level = root.level
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "agent.log"
+            try:
+                configure_logging(
+                    "AGENT", "INFO", console=False, file_path=log_path,
+                    max_bytes=180, backup_count=2,
+                )
+                logger = logging.getLogger("terentiy.edge.test")
+                for index in range(10):
+                    logger.info("rotation-message-%s-%s", index, "x" * 40)
+                for handler in root.handlers:
+                    handler.flush()
+
+                self.assertTrue(log_path.exists())
+                self.assertTrue((Path(directory) / "agent.log.1").exists())
+            finally:
+                for handler in root.handlers:
+                    handler.close()
+                root.handlers.clear()
+                root.handlers.extend(previous_handlers)
+                root.setLevel(previous_level)
+
 
 if __name__ == "__main__":
     unittest.main()

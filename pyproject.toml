@@ -9,20 +9,18 @@ description = "Local-first person monitoring prototype"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    # ONNX Runtime поддерживает современный NumPy 2; не наследуем ABI-ограничение MMPose/xtcocotools.
+    # ONNX Runtime поддерживает современный NumPy 2.
     "numpy>=2,<3",
     "fastapi>=0.115,<1",
     "uvicorn>=0.30,<1",
     "opencv-python>=4.10,<5",
     "ultralytics>=8.4,<9",
     "mediapipe>=1.0,<2",
-    # Runtime для YOLO ONNX -> RTMPose ONNX; MMPose/MMCV в production не требуются.
+    # Runtime для YOLO ONNX -> RTMPose ONNX.
     "onnxruntime-gpu>=1.22,<2",
 ]
 
 [project.optional-dependencies]
-# Экспериментальный MMPose stack намеренно отключён: на Windows он закреплял старый NumPy ABI.
-# mmpose = ["mmpose>=1.3.2,<2", "mmdet>=3.0,<4"]
 dev = []
 
 [project.scripts]

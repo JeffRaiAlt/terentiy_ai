@@ -32,6 +32,7 @@ class RawPersonDetection:
 
     bbox_xyxy: tuple[float, float, float, float]
     confidence: float
+    track_id: int | None = None
 
 
 class PersonDetectionModel(ABC):
@@ -55,6 +56,9 @@ class PersonDetectionModel(ABC):
     @abstractmethod
     def predict(self, image: Any) -> list[RawPersonDetection]:
         """Выполнить инференс изображения и вернуть сырые детекции людей."""
+
+    def reset_tracking(self) -> None:
+        """Сбросить состояние tracker-а после разрыва видеопотока."""
 
 
 class UltralyticsYoloPersonDetectionModel(PersonDetectionModel):
@@ -152,6 +156,12 @@ class UltralyticsYoloPersonDetectionModel(PersonDetectionModel):
             for xyxy, confidence in zip(coordinates, confidences)
         ]
 
+    def reset_tracking(self) -> None:
+        """Не переносить ByteTrack ID между несвязанными сессиями камеры."""
+        predictor = getattr(self._model, "predictor", None)
+        for tracker in getattr(predictor, "trackers", ()):
+            tracker.reset()
+
 
 class DisabledPersonDetectionModel(PersonDetectionModel):
     """Явная заглушка модели до начала реализации ML-части Stage 01."""
@@ -177,6 +187,44 @@ class DisabledPersonDetectionModel(PersonDetectionModel):
         raise RuntimeError("ML model is disabled")
 
 
+class OnnxRtmDetPersonDetectionModel(PersonDetectionModel):
+    """RTMDet ONNX person detector for the common person-first pipeline."""
+
+    def __init__(self, weights: str, confidence_threshold: float, image_size: int) -> None:
+        self._weights, self._confidence_threshold, self._image_size = weights, confidence_threshold, image_size
+        self._session: Any | None = None
+        try:
+            import onnxruntime as ort
+            # Не пробуем CUDA вслепую: несовместимые CUDA/cuDNN DLL печатаются самим
+            # ONNX Runtime в консоль в нечитаемой кодировке ещё до Python logging.
+            # CPU остаётся надёжным baseline; GPU включим отдельной совместимой сборкой.
+            self._session = ort.InferenceSession(weights, providers=["CPUExecutionProvider"])
+        except Exception as error:
+            LOGGER.exception("RTMDet initialization failed: %s", error)
+
+    @property
+    def ready(self) -> bool: return self._session is not None
+    @property
+    def name(self) -> str: return "onnx-rtmdet-person-detector"
+    @property
+    def version(self) -> str: return self._weights
+
+    def predict(self, image: Any) -> list[RawPersonDetection]:
+        if self._session is None: raise RuntimeError("RTMDet is not initialized")
+        import cv2
+        import numpy as np
+        height, width = image.shape[:2]
+        scale = min(self._image_size / width, self._image_size / height)
+        resized = cv2.resize(image, (round(width * scale), round(height * scale)))
+        canvas = np.full((self._image_size, self._image_size, 3), 114, dtype=np.uint8)
+        top, left = (self._image_size - resized.shape[0]) // 2, (self._image_size - resized.shape[1]) // 2
+        canvas[top:top + resized.shape[0], left:left + resized.shape[1]] = resized
+        tensor = ((canvas.astype(np.float32) - [103.53, 116.28, 123.675]) / [57.375, 57.12, 58.395]).transpose(2, 0, 1)[None].astype(np.float32)
+        output = self._session.run(None, {self._session.get_inputs()[0].name: tensor})[0][0]
+        return [RawPersonDetection(((float(x1)-left)/scale, (float(y1)-top)/scale, (float(x2)-left)/scale, (float(y2)-top)/scale), float(score))
+                for x1, y1, x2, y2, score in output if float(score) >= self._confidence_threshold]
+
+
 @dataclass(frozen=True)
 class RawPoseKeypoint:
     """Одна именованная точка скелета до преобразования в edge-контракт."""
@@ -198,6 +246,7 @@ class RawPoseDetection:
     keypoints: list[RawPoseKeypoint]
     # Top-down backend сохраняет bbox detector-а, чтобы диагностика показывала источник позы.
     bbox_xyxy: tuple[float, float, float, float] | None = None
+    track_id: int | None = None
 
 
 class PoseDetectionModel(ABC):
@@ -222,46 +271,11 @@ class PoseDetectionModel(ABC):
     def predict(self, image: Any) -> list[RawPoseDetection]:
         """Распознать позы на одном OpenCV-кадре без побочных эффектов."""
 
-
-class FilteredPoseDetectionModel(PoseDetectionModel):
-    """Базовый класс, единообразно очищающий pose-результаты любого backend-а."""
-
-    def __init__(self, keypoint_confidence_threshold: float, min_keypoint_span_pixels: float) -> None:
-        """Проверить общие пороги, одинаково применяемые к Ultralytics и MediaPipe."""
-        if not 0 <= keypoint_confidence_threshold <= 1:
-            raise ValueError("Pose keypoint confidence threshold must be between 0 and 1")
-        if min_keypoint_span_pixels <= 0:
-            raise ValueError("Pose minimum keypoint span must be positive")
-        self._keypoint_confidence_threshold = keypoint_confidence_threshold
-        self._min_keypoint_span_pixels = min_keypoint_span_pixels
-
-    def _filter_people(self, people: list[RawPoseDetection]) -> list[RawPoseDetection]:
-        """Убрать слабые точки и ложные узкие скелеты, сохраняя единый raw-контракт."""
-        filtered_people = [
-            RawPoseDetection(
-                confidence=person.confidence,
-                # Bbox нужен диагностике top-down pipeline и не должен теряться при фильтрации точек.
-                bbox_xyxy=person.bbox_xyxy,
-                keypoints=[
-                    point for point in person.keypoints
-                    if point.confidence >= self._keypoint_confidence_threshold
-                ],
-            )
-            for person in people
-        ]
-        return [person for person in filtered_people if self._has_minimum_keypoint_span(person)]
-
-    def _has_minimum_keypoint_span(self, person: RawPoseDetection) -> bool:
-        """Проверить, что самый левый и правый keypoints разнесены достаточно далеко."""
-        if not person.keypoints:
-            return False
-        horizontal_span = max(point.x for point in person.keypoints) - min(
-            point.x for point in person.keypoints
-        )
-        return horizontal_span >= self._min_keypoint_span_pixels
+    def reset_tracking(self) -> None:
+        """Сбросить необязательное внутреннее состояние multi-object tracker-а."""
 
 
-class UltralyticsYoloPoseDetectionModel(FilteredPoseDetectionModel):
+class UltralyticsYoloPoseDetectionModel(PoseDetectionModel):
     """Ultralytics YOLO pose-модель, преобразующая COCO keypoints в имена."""
 
     # Порядок задан форматом COCO Keypoints, который использует стандартная pose-модель.
@@ -273,8 +287,8 @@ class UltralyticsYoloPoseDetectionModel(FilteredPoseDetectionModel):
     )
 
     def __init__(self, weights: str, confidence_threshold: float,
-                 keypoint_confidence_threshold: float, iou_threshold: float,
-                 image_size: int, device: str, min_keypoint_span_pixels: float = 80.0) -> None:
+                 iou_threshold: float, image_size: int, device: str,
+                 tracking_enabled: bool = False, tracking_tracker: str = "bytetrack.yaml") -> None:
         """Загрузить отдельные pose-веса и проверить все параметры до инференса."""
         if not 0 <= confidence_threshold <= 1:
             raise ValueError("Pose confidence threshold must be between 0 and 1")
@@ -282,13 +296,13 @@ class UltralyticsYoloPoseDetectionModel(FilteredPoseDetectionModel):
             raise ValueError("Pose IoU threshold must be between 0 and 1")
         if image_size <= 0:
             raise ValueError("Pose image size must be positive")
-        # Общая база проверит и сохранит пороги, независимые от конкретной библиотеки.
-        super().__init__(keypoint_confidence_threshold, min_keypoint_span_pixels)
         # Параметры сохраняются, чтобы каждый вызов predict был воспроизводимым.
         self._weights = weights
         self._confidence_threshold = confidence_threshold
         self._iou_threshold = iou_threshold
         self._image_size = image_size
+        self._tracking_enabled = tracking_enabled
+        self._tracking_tracker = tracking_tracker
         self._device = "unavailable"
         self._model: Any | None = None
         try:
@@ -326,11 +340,19 @@ class UltralyticsYoloPoseDetectionModel(FilteredPoseDetectionModel):
         if image is None or not hasattr(image, "shape") or len(image.shape) < 2:
             raise ValueError("Pose model input must be an OpenCV image")
         # Pose-веса уже предназначены для людей, поэтому classes-фильтр не нужен.
-        results = self._model.predict(
-            source=image, conf=self._confidence_threshold, iou=self._iou_threshold,
-            imgsz=self._image_size, device=self._device, verbose=False,
+        arguments = {
+            "source": image, "conf": self._confidence_threshold, "iou": self._iou_threshold,
+            "imgsz": self._image_size, "device": self._device, "verbose": False,
+        }
+        results = (
+            self._model.track(**arguments, persist=True, tracker=self._tracking_tracker)
+            if self._tracking_enabled else self._model.predict(**arguments)
         )
-        if not results or results[0].keypoints is None:
+        if not results:
+            LOGGER.info("YOLO pose output is empty | reason=no_model_result")
+            return []
+        if results[0].boxes is None or results[0].keypoints is None:
+            LOGGER.info("YOLO pose output is empty | reason=no_detected_pose")
             return []
         # ``xy`` содержит пиксельные координаты, пригодные для подписи на JPEG.
         coordinates = results[0].keypoints.xy.detach().cpu().tolist()
@@ -341,6 +363,10 @@ class UltralyticsYoloPoseDetectionModel(FilteredPoseDetectionModel):
         person_confidences = (boxes.conf.detach().cpu().tolist()
                               if boxes is not None and boxes.conf is not None
                               else [0.0] * len(coordinates))
+        track_ids = (
+            boxes.id.detach().cpu().tolist()
+            if boxes is not None and boxes.id is not None else [None] * len(coordinates)
+        )
         detected_people = [
             RawPoseDetection(
                 confidence=float(person_confidences[index]),
@@ -351,14 +377,24 @@ class UltralyticsYoloPoseDetectionModel(FilteredPoseDetectionModel):
                     )
                     for keypoint_index, point in enumerate(points[:len(self.KEYPOINT_NAMES)])
                 ],
+                bbox_xyxy=tuple(float(value) for value in boxes.xyxy[index].detach().cpu().tolist())
+                if boxes is not None else None,
+                track_id=int(track_ids[index]) if track_ids[index] is not None else None,
             )
             for index, points in enumerate(coordinates)
         ]
-        # У настоящего человека keypoints распределены по ширине тела, у тряпки — почти в линии.
-        return self._filter_people(detected_people)
+        return detected_people
+
+    def reset_tracking(self) -> None:
+        """Не переносить ByteTrack ID между несвязанными сессиями видеопотока."""
+        if self._model is None:
+            return
+        predictor = getattr(self._model, "predictor", None)
+        for tracker in getattr(predictor, "trackers", ()):
+            tracker.reset()
 
 
-class MediaPipePoseLandmarkerModel(FilteredPoseDetectionModel):
+class MediaPipePoseLandmarkerModel(PoseDetectionModel):
     """MediaPipe Pose Landmarker, приведённый к тому же raw pose-контракту, что YOLO."""
 
     # Порядок совпадает с официальным перечислением 33 MediaPipe PoseLandmark.
@@ -373,13 +409,11 @@ class MediaPipePoseLandmarkerModel(FilteredPoseDetectionModel):
     )
 
     def __init__(
-        self, model_path: str, keypoint_confidence_threshold: float,
-        min_keypoint_span_pixels: float, num_poses: int,
+        self, model_path: str, num_poses: int,
         min_pose_detection_confidence: float, min_pose_presence_confidence: float,
         min_tracking_confidence: float,
     ) -> None:
         """Загрузить локальный MediaPipe ``.task`` bundle и настроить IMAGE-инференс."""
-        super().__init__(keypoint_confidence_threshold, min_keypoint_span_pixels)
         if num_poses < 1:
             raise ValueError("MediaPipe num_poses must be at least 1")
         for parameter_name, parameter_value in {
@@ -471,20 +505,18 @@ class MediaPipePoseLandmarkerModel(FilteredPoseDetectionModel):
                 if raw_keypoints else 0.0
             )
             people.append(RawPoseDetection(confidence=person_confidence, keypoints=raw_keypoints))
-        return self._filter_people(people)
+        return people
 
 
-class OnnxRtmPoseDetectionModel(FilteredPoseDetectionModel):
+class OnnxRtmPoseDetectionModel(PoseDetectionModel):
     """ONNX Runtime pipeline: YOLO person boxes -> cropped RTMPose SimCC keypoints."""
 
     # RTMPose body-17 использует тот же порядок COCO, что и YOLO pose.
     KEYPOINT_NAMES = UltralyticsYoloPoseDetectionModel.KEYPOINT_NAMES
 
     def __init__(self, detector_path: str, pose_path: str, detector_type: str, confidence_threshold: float,
-                 keypoint_confidence_threshold: float, image_size: int,
-                 min_keypoint_span_pixels: float) -> None:
+                 image_size: int) -> None:
         """Загрузить два ONNX-файла; CUDA выбирается Runtime-ом, CPU остаётся безопасным fallback."""
-        super().__init__(keypoint_confidence_threshold, min_keypoint_span_pixels)
         self._detector_path, self._pose_path, self._detector_type = detector_path, pose_path, detector_type
         self._confidence_threshold, self._image_size = confidence_threshold, image_size
         self._detector: Any | None = None
@@ -577,110 +609,4 @@ class OnnxRtmPoseDetectionModel(FilteredPoseDetectionModel):
         """Использовать bbox YOLO одного кадра как входы RTMPose для всех найденных людей."""
         if not self.ready:
             raise RuntimeError("ONNX RTMPose sessions are not initialized")
-        return self._filter_people([self._predict_person_pose(image, person) for person in self._detect_people(image)])
-
-
-class MMPoseModel(FilteredPoseDetectionModel):
-    """Адаптер MMPose top-down pipeline к общему raw pose-контракту проекта."""
-
-    def __init__(
-        self, pose2d: str, pose2d_weights: str, detector: str, detector_weights: str,
-        device: str, keypoint_confidence_threshold: float, min_keypoint_span_pixels: float,
-    ) -> None:
-        """Создать MMPoseInferencer с preset-ом или с локальными custom config/checkpoint."""
-        super().__init__(keypoint_confidence_threshold, min_keypoint_span_pixels)
-        # Alias/config обязателен: без него MMPose не знает, какую схему keypoints применять.
-        if not pose2d.strip():
-            raise ValueError("MMPose pose2d model alias or config path must not be empty")
-        self._pose2d = pose2d
-        self._pose2d_weights = pose2d_weights
-        self._inferencer: Any | None = None
-        self._keypoint_names: tuple[str, ...] = ()
-        try:
-            # Импорт ленивый: остальные backend-ы запускаются без тяжёлого OpenMMLab stack.
-            from mmpose.apis import MMPoseInferencer
-            # Пустые optional paths не передаём, чтобы inferencer применил preset по умолчанию.
-            arguments: dict[str, Any] = {"pose2d": pose2d, "device": device}
-            if pose2d_weights:
-                arguments["pose2d_weights"] = pose2d_weights
-            if detector:
-                arguments["det_model"] = detector
-            if detector_weights:
-                arguments["det_weights"] = detector_weights
-            self._inferencer = MMPoseInferencer(**arguments)
-            # Dataset metadata задаёт имена для COCO, WholeBody и custom MMPose схем.
-            self._keypoint_names = self._read_keypoint_names()
-            LOGGER.info(
-                "MMPose ready | pose2d=%s | pose_weights=%s | detector=%s | keypoints=%s",
-                pose2d, pose2d_weights or "preset", detector or "preset", len(self._keypoint_names),
-            )
-        except Exception as error:
-            LOGGER.exception("MMPose initialization failed: %s", error)
-
-    @property
-    def ready(self) -> bool:
-        """Сообщить, что MMPose pose и detector pipeline успешно создан."""
-        return self._inferencer is not None
-
-    @property
-    def name(self) -> str:
-        """Вернуть имя backend-а, отличимое от YOLO и MediaPipe в логах."""
-        return "mmpose"
-
-    @property
-    def version(self) -> str:
-        """Вернуть checkpoint либо alias как доступный идентификатор версии модели."""
-        return self._pose2d_weights or self._pose2d
-
-    def _read_keypoint_names(self) -> tuple[str, ...]:
-        """Получить ordered keypoint names из metadata выбранной MMPose dataset-схемы."""
-        if self._inferencer is None:
-            return ()
-        # В MMPose 1.x unified ``MMPoseInferencer`` кладёт выбранный 2D backend в ``inferencer``.
-        # Старое имя ``pose2d_inferencer`` оставлено как fallback для совместимости с другим API.
-        pose2d_inferencer = getattr(self._inferencer, "inferencer", None)
-        if pose2d_inferencer is None:
-            pose2d_inferencer = getattr(self._inferencer, "pose2d_inferencer", None)
-        model = getattr(pose2d_inferencer, "model", None)
-        metadata = getattr(model, "dataset_meta", {})
-        if not isinstance(metadata, dict):
-            return ()
-        # MMPose 1.3.2 называет это поле ``keypoint_id2name``: ``0 -> nose`` и т. д.
-        # ``keypoint_name`` поддерживаем для custom config-ов с более простым форматом metadata.
-        names = metadata.get("keypoint_id2name", metadata.get("keypoint_name", ()))
-        if isinstance(names, dict):
-            # Config MMPose хранит mapping ``индекс -> имя``; сортировка восстанавливает порядок.
-            return tuple(str(names[index]) for index in sorted(names))
-        return tuple(str(name) for name in names)
-
-    def predict(self, image: Any) -> list[RawPoseDetection]:
-        """Выполнить top-down inference и привести предсказания MMPose к raw keypoints."""
-        if self._inferencer is None:
-            raise RuntimeError("MMPose inferencer is not initialized")
-        if image is None or not hasattr(image, "shape") or len(image.shape) < 2:
-            raise ValueError("MMPose pose input must be an OpenCV image")
-        # API возвращает generator даже для одного ndarray; берём единственный result кадра.
-        result = next(self._inferencer(image, return_vis=False, show=False))
-        prediction_batches = result.get("predictions", [])
-        instances = prediction_batches[0] if prediction_batches else []
-        people: list[RawPoseDetection] = []
-        for instance in instances:
-            coordinates = instance.get("keypoints", [])
-            scores = instance.get("keypoint_scores", [])
-            raw_keypoints = [
-                RawPoseKeypoint(
-                    # Custom model без metadata остаётся диагностируемым по стабильному индексу.
-                    name=(self._keypoint_names[index] if index < len(self._keypoint_names)
-                          else f"keypoint_{index}"),
-                    x=float(point[0]),
-                    y=float(point[1]),
-                    confidence=float(scores[index]) if index < len(scores) else 0.0,
-                )
-                for index, point in enumerate(coordinates)
-            ]
-            # Detector score не всегда есть; средняя point confidence сохраняет полезную диагностику.
-            person_confidence = float(instance.get("bbox_score", 0.0))
-            if not person_confidence and raw_keypoints:
-                person_confidence = sum(point.confidence for point in raw_keypoints) / len(raw_keypoints)
-            people.append(RawPoseDetection(confidence=person_confidence, keypoints=raw_keypoints))
-        return self._filter_people(people)
+        return [self._predict_person_pose(image, person) for person in self._detect_people(image)]
