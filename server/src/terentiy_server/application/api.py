@@ -1,0 +1,217 @@
+"""HTTP-адаптер публичного контракта сервера.
+
+Модуль намеренно не содержит SQL и ML-логику. FastAPI валидирует форму запроса,
+аутентифицирует caller и передаёт данные узким application-service. Обратное
+преобразование ``ServiceError`` в стабильный HTTP-ответ также находится здесь.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+
+from terentiy_server.domain.types import PrincipalType
+from terentiy_server.application.services import (
+    AgentService,
+    IdentityService,
+    MobileReadService,
+    ServiceError,
+    parse_multipart_metadata,
+)
+
+
+class MobileActivationRequest(BaseModel):
+    """Тело одноразовой активации мобильного устройства."""
+    installation_code: str
+    device_id: str
+    pin: str = Field(pattern=r"^\d{6}$")
+
+
+class MobileLoginRequest(BaseModel):
+    """Тело входа уже активированного мобильного устройства."""
+    device_id: str
+    pin: str = Field(pattern=r"^\d{6}$")
+
+
+class AgentActivationRequest(BaseModel):
+    """Метаданные edge-агента, создаваемого для installation code."""
+    installation_code: str
+    agent_name: str
+    camera_id: str
+    software_version: str
+
+
+class CommandAcknowledgement(BaseModel):
+    """Результат исполнения команды, который агент возвращает при polling."""
+    status: str
+    result: dict[str, Any] | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+def create_http_app(
+    identity: IdentityService,
+    agents: AgentService,
+    mobile: MobileReadService,
+    database_ready: Callable[[], bool],
+) -> FastAPI:
+    """Собрать HTTP-приложение из уже созданных сервисов.
+
+    Вызывающая composition root передаёт готовые зависимости. Благодаря этому
+    адаптер не создаёт engine, storage или модели сам и одинаково работает под
+    Uvicorn, тестовым ASGI-клиентом и другим ASGI-host.
+    """
+    app = FastAPI(title="Terentiy Server API", version="1.0.0")
+    bearer = HTTPBearer(auto_error=False)
+
+    @app.exception_handler(ServiceError)
+    async def service_error_handler(_request: Request, error: ServiceError) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status,
+            content={"code": error.code, "message": str(error)},
+        )
+
+    def current_identity() -> IdentityService:
+        return identity
+
+    def principal(
+        expected_type: PrincipalType,
+        credentials: HTTPAuthorizationCredentials | None,
+        current: IdentityService,
+    ) -> str:
+        """Проверить bearer token и вернуть ID principal требуемого типа."""
+        if credentials is None:
+            raise ServiceError(401, "unauthorized", "Valid bearer token required")
+        return current.authenticate(credentials.credentials, expected_type)
+
+    def mobile_principal(
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+        current: IdentityService = Depends(current_identity),
+    ) -> str:
+        return principal(PrincipalType.MOBILE, credentials, current)
+
+    def agent_principal(
+        credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
+        current: IdentityService = Depends(current_identity),
+    ) -> str:
+        return principal(PrincipalType.AGENT, credentials, current)
+
+    def own_agent(agent_id: str, principal_id: str = Depends(agent_principal)) -> str:
+        """Не дать агенту прочитать или изменить ресурсы другого agent_id."""
+        if principal_id != agent_id:
+            raise ServiceError(403, "forbidden", "An agent can access only its own resources")
+        return principal_id
+
+    async def read_limited(upload: UploadFile, maximum_mb: int, kind: str) -> bytes:
+        """Прочитать multipart-файл с лимитом, не позволяя загрузить лишний MB.
+
+        Читаем лимит плюс один байт: так размер проверяется до передачи данных
+        сервису и не требуется доверять ``Content-Length`` от клиента.
+        """
+        content = await upload.read(maximum_mb * 1024 * 1024 + 1)
+        if len(content) > maximum_mb * 1024 * 1024:
+            raise ServiceError(413, f"{kind}_too_large", f"{kind.capitalize()} exceeds configured size limit")
+        return content
+
+    @app.get("/health")
+    def health() -> JSONResponse:
+        # Health проверяет доступность именно БД: без неё API не может принять
+        # кадр атомарно вместе с media metadata и MlJob.
+        if not database_ready():
+            return JSONResponse(status_code=503, content={"status": "degraded", "database": "unavailable"})
+        return JSONResponse(content={"status": "ok", "database": "ok"})
+
+    @app.post("/api/v1/mobile/activate", status_code=201)
+    def activate_mobile(
+        body: MobileActivationRequest,
+    ) -> dict[str, str]:
+        return identity.activate_mobile(body.model_dump())
+
+    @app.post("/api/v1/mobile/login")
+    def login_mobile(
+        body: MobileLoginRequest,
+    ) -> dict[str, str]:
+        return identity.login_mobile(body.model_dump())
+
+    @app.post("/api/v1/agents/activate", status_code=201)
+    def activate_agent(
+        body: AgentActivationRequest,
+    ) -> dict[str, str]:
+        return identity.activate_agent(body.model_dump())
+
+    @app.put("/api/v1/agents/{agent_id}/status")
+    def update_status(
+        agent_id: str,
+        body: dict[str, Any],
+        _principal: str = Depends(own_agent),
+    ) -> dict[str, str]:
+        return agents.update_status(agent_id, body)
+
+    @app.post("/api/v1/agents/{agent_id}/frames", status_code=202)
+    async def ingest_frame(
+        agent_id: str,
+        metadata: Annotated[str, Form()],
+        image: Annotated[UploadFile, File()],
+        _principal: str = Depends(own_agent),
+    ) -> dict[str, Any]:
+        # Binary multipart и JSON metadata разделены сознательно: JPEG не
+        # кодируется base64 и не расходует память на лишнюю копию JSON.
+        content = await read_limited(image, agents.http.max_frame_size_mb, "frame")
+        return agents.ingest_frame(agent_id, parse_multipart_metadata(metadata), content)
+
+    @app.get("/api/v1/agents/{agent_id}/commands")
+    def poll_commands(
+        agent_id: str,
+        limit: int = 20,
+        _principal: str = Depends(own_agent),
+    ) -> dict[str, list[dict[str, Any]]]:
+        return agents.poll_commands(agent_id, limit)
+
+    @app.post("/api/v1/agents/{agent_id}/commands/{command_id}/ack")
+    def acknowledge_command(
+        agent_id: str,
+        command_id: str,
+        body: CommandAcknowledgement,
+        _principal: str = Depends(own_agent),
+    ) -> dict[str, Any]:
+        return agents.acknowledge_command(agent_id, command_id, body.model_dump(exclude_none=True))
+
+    @app.post("/api/v1/agents/{agent_id}/clips", status_code=202)
+    async def ingest_clip(
+        agent_id: str,
+        metadata: Annotated[str, Form()],
+        clip: Annotated[UploadFile, File()],
+        _principal: str = Depends(own_agent),
+    ) -> dict[str, Any]:
+        # Для MP4 используется отдельный лимит: клип ожидаемо существенно больше
+        # JPEG, но всё равно не должен быть неограниченной загрузкой.
+        content = await read_limited(clip, agents.http.max_clip_size_mb, "clip")
+        return agents.ingest_clip(agent_id, parse_multipart_metadata(metadata), content)
+
+    @app.get("/api/v1/agents")
+    def list_agents(
+        mobile_id: str = Depends(mobile_principal),
+    ) -> dict[str, list[dict[str, Any]]]:
+        return mobile.list_agents(mobile_id)
+
+    @app.get("/api/v1/events")
+    def list_events(
+        agent_id: str | None = None,
+        mobile_id: str = Depends(mobile_principal),
+    ) -> dict[str, list[dict[str, Any]]]:
+        return mobile.list_fall_events(mobile_id, agent_id)
+
+    @app.get("/api/v1/media/{media_id}")
+    def get_media(
+        media_id: str,
+        mobile_id: str = Depends(mobile_principal),
+    ) -> Response:
+        content, content_type = mobile.read_media(mobile_id, media_id)
+        return Response(content=content, media_type=content_type)
+
+    return app

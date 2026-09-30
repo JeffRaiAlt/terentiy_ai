@@ -1,0 +1,17 @@
+# Optional Docker Compose override for an NVIDIA-equipped server.
+# Run it together with compose.yaml; the default compose file remains CPU-only.
+#
+# One ``worker`` process is the default and recommended starting point for one
+# GPU: it keeps a single loaded copy of each ML model and owns its CUDA context.
+# Do not use ``docker compose --scale worker=N`` on one GPU without measuring
+# GPU memory, throughput and latency first: replicas duplicate models and can
+# compete for the same device. For several GPUs, define one worker service per
+# device and pin each one with CUDA_VISIBLE_DEVICES (or the equivalent runtime
+# device reservation), rather than exposing every GPU to every replica.
+services:
+  worker:
+    build:
+      target: worker-gpu
+    gpus: all
+    environment:
+      TERENTIY_ML_DEVICE: cuda

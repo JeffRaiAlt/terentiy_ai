@@ -1,0 +1,53 @@
+[logging]
+level = "INFO"
+console = true
+
+[server]
+host = "0.0.0.0"
+port = 8080
+max_frame_size_mb = 8
+max_clip_size_mb = 8
+agent_offline_after_seconds = 30
+
+[database]
+url = "${TERENTIY_DATABASE_URL}"
+pool_size = 2
+max_overflow = 0
+
+[storage]
+root_directory = "/tmp/terentiy-media"
+
+[security]
+token_pepper = "${TERENTIY_TOKEN_PEPPER}"
+
+[installation_codes]
+path = "installation-codes.toml"
+
+[worker]
+poll_interval_seconds = 1
+max_attempts = 3
+stale_job_after_seconds = 60
+
+[ml]
+device = "cpu"
+rules_path = "../../config/fall-rules.toml"
+tracking_history_seconds = 15
+tracking_iou_threshold = 0.2
+fall_cooldown_seconds = 30
+
+[ml.person]
+provider = "ultralytics"
+weights = "/models/person.pt"
+confidence_threshold = 0.25
+iou_threshold = 0.45
+image_size = 640
+
+[ml.pose]
+provider = "ultralytics"
+weights = "/models/pose.pt"
+confidence_threshold = 0.25
+keypoint_confidence_threshold = 0.25
+
+[clips]
+before_seconds = 15
+after_seconds = 15

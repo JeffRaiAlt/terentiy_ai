@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import os
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from terentiy_server.config.settings import ServerSettings
+from terentiy_server.domain.types import MediaKind, PersonProvider, PoseProvider
+from terentiy_server.diagnostics.sink import JsonlMlDiagnosticSink
+from terentiy_server.diagnostic_report import render_report
+from terentiy_server.ml.analyzer import ServerFrameAnalyzer
+from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
+from terentiy_server.persistence.storage import FileSystemMediaStorage
+from terentiy_server.security.hashing import password_hash, password_matches, token_hash
+
+
+class ServerSettingsTests(unittest.TestCase):
+    def test_local_environment_file_supplies_missing_values(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        source = (project / "config" / "server.example.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            local_project = Path(directory)
+            config_directory = local_project / "config"
+            config_directory.mkdir()
+            config_path = config_directory / "server.toml"
+            config_path.write_text(source, encoding="utf-8")
+            (local_project / ".env.local").write_text(
+                "TERENTIY_DATABASE_URL=postgresql+psycopg://local:pass@127.0.0.1:5432/terentiy\n"
+                "TERENTIY_TOKEN_PEPPER=local-pepper\n"
+                "TERENTIY_MEDIA_ROOT=../local-media\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {}, clear=True):
+                settings = ServerSettings.from_file(config_path)
+        self.assertEqual("postgresql+psycopg://local:pass@127.0.0.1:5432/terentiy", settings.database.url)
+        self.assertEqual((local_project / "local-media").resolve(), settings.storage.root_directory)
+
+    def test_process_environment_has_priority_over_local_environment_file(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        source = (project / "config" / "server.example.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            local_project = Path(directory)
+            config_directory = local_project / "config"
+            config_directory.mkdir()
+            config_path = config_directory / "server.toml"
+            config_path.write_text(source, encoding="utf-8")
+            (local_project / ".env.local").write_text(
+                "TERENTIY_DATABASE_URL=postgresql+psycopg://local:pass@127.0.0.1:5432/terentiy\n"
+                "TERENTIY_TOKEN_PEPPER=local-pepper\n",
+                encoding="utf-8",
+            )
+            with patch.dict(
+                os.environ,
+                {
+                    "TERENTIY_DATABASE_URL": "postgresql+psycopg://docker:pass@db:5432/terentiy",
+                    "TERENTIY_TOKEN_PEPPER": "docker-pepper",
+                },
+                clear=True,
+            ):
+                settings = ServerSettings.from_file(config_path)
+        self.assertEqual("postgresql+psycopg://docker:pass@db:5432/terentiy", settings.database.url)
+        self.assertEqual("docker-pepper", settings.security.token_pepper)
+
+    def test_example_config_is_self_contained_and_server_owned(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        with patch.dict(
+            os.environ,
+            {
+                "TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy",
+                "TERENTIY_TOKEN_PEPPER": "test-pepper",
+                "TERENTIY_MEDIA_ROOT": "../runtime-media",
+            },
+            clear=False,
+        ):
+            settings = ServerSettings.from_file(project / "config" / "server.example.toml")
+        self.assertEqual("postgresql+psycopg://user:pass@db:5432/terentiy", settings.database.url)
+        self.assertEqual((project / "runtime-media").resolve(), settings.storage.root_directory)
+        self.assertEqual("cpu", settings.ml.device)
+        self.assertFalse(hasattr(settings, "agent"))
+        self.assertFalse(settings.diagnostics.debug_images_enabled)
+
+    def test_worker_rejects_missing_required_model_weights(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        with patch.dict(
+            os.environ,
+            {
+                "TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy",
+                "TERENTIY_TOKEN_PEPPER": "test-pepper",
+            },
+            clear=False,
+        ):
+            settings = ServerSettings.from_file(project / "tests" / "fixtures" / "server.toml")
+        with self.assertRaisesRegex(RuntimeError, "weights were not found"):
+            ServerFrameAnalyzer(settings.ml)
+
+    def test_provider_factories_select_all_supported_adapters(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        with patch.dict(os.environ, {"TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy", "TERENTIY_TOKEN_PEPPER": "test-pepper"}, clear=False):
+            settings = ServerSettings.from_file(project / "config" / "server.example.toml")
+        with (
+            patch("terentiy_server.ml.providers.UltralyticsPersonDetector", return_value="person-yolo") as yolo_person,
+            patch("terentiy_server.ml.providers.OnnxRtmdetPersonDetector", return_value="person-rtmdet") as rtmdet,
+            patch("terentiy_server.ml.providers.UltralyticsPoseDetector", return_value="pose-yolo") as yolo_pose,
+            patch("terentiy_server.ml.providers.MediaPipePoseDetector", return_value="pose-mediapipe") as mediapipe,
+            patch("terentiy_server.ml.providers.OnnxRtmposeDetector", return_value="pose-rtmpose") as rtmpose,
+        ):
+            self.assertEqual("person-yolo", create_person_detector(settings.ml.person, "cpu"))
+            self.assertEqual("person-rtmdet", create_person_detector(replace(settings.ml.person, provider=PersonProvider.RTMDET), "cpu"))
+            self.assertEqual("pose-yolo", create_pose_detector(settings.ml.pose, "cpu"))
+            self.assertEqual("pose-mediapipe", create_pose_detector(replace(settings.ml.pose, provider=PoseProvider.MEDIAPIPE), "cpu"))
+            self.assertEqual("pose-rtmpose", create_pose_detector(replace(settings.ml.pose, provider=PoseProvider.ONNX_RTMPOSE), "cpu"))
+        self.assertTrue(all(mock.called for mock in (yolo_person, rtmdet, yolo_pose, mediapipe, rtmpose)))
+
+    def test_runtime_configuration_rejects_sqlite(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        source = (project / "tests" / "fixtures" / "server.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "server.toml"
+            config_path.write_text(
+                source.replace("${TERENTIY_DATABASE_URL}", "sqlite+pysqlite:///not-a-runtime.db"),
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"TERENTIY_TOKEN_PEPPER": "test-pepper"}, clear=False):
+                with self.assertRaisesRegex(ValueError, "PostgreSQL"):
+                    ServerSettings.from_file(config_path)
+
+    def test_top_down_pose_retries_rotated_crop_and_restores_coordinates(self) -> None:
+        import numpy as np
+
+        analyzer = object.__new__(ServerFrameAnalyzer)
+        analyzer.config = SimpleNamespace(pose=SimpleNamespace(
+            top_down_crop_margin_ratio=0.2, keypoint_confidence_threshold=0.25,
+            minimum_keypoint_span_pixels=1,
+        ))
+        pose = PoseCandidate(None, 0.9, (
+            ProviderKeypoint("left_hip", 2, 3, 0.8), ProviderKeypoint("right_hip", 4, 5, 0.8),
+        ))
+        analyzer._pose_model = Mock()
+        analyzer._pose_model.detect.side_effect = [[], [pose]]
+        image = np.zeros((100, 100, 3), dtype=np.uint8)
+        person = PersonCandidate((10, 20, 30, 60), 0.9)
+
+        poses, diagnostics = analyzer._detect_poses(image, [person])
+
+        self.assertEqual(2, analyzer._pose_model.detect.call_count)
+        self.assertEqual([person.bbox_xyxy], [item[0] for item in poses])
+        point = poses[0][1][0]
+        # Crop: x=6..34, y=12..68. Inverse of 90° clockwise rotation is (x, y)=(y', h-1-x').
+        self.assertEqual((9, 65, 0.8), (point.x, point.y, point.confidence))
+        self.assertEqual({"raw_candidates": 1, "accepted_candidates": 1, "rejected_by_rule": {}}, diagnostics)
+
+
+class StorageAndSecurityTests(unittest.TestCase):
+    def test_ml_diagnostics_are_append_only_jsonl_partitioned_by_date(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            sink = JsonlMlDiagnosticSink(Path(directory), "worker-1")
+            sink.append("ml_analysis", {"agent_id": "agent-1", "fall_detected": False, "analysis": {"fall": {"candidate_rules": []}}})
+            paths = list(Path(directory).rglob("*.jsonl"))
+            self.assertEqual(1, len(paths))
+            rows = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
+        self.assertEqual("ml_analysis", rows[0]["event_type"])
+        self.assertEqual("worker-1", rows[0]["worker_id"])
+        self.assertEqual("agent-1", rows[0]["agent_id"])
+
+    def test_ml_diagnostic_report_shows_compact_pose_tracking_and_reason_json(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frame = root / "media" / "frame" / "ab" / "frame.jpg"
+            frame.parent.mkdir(parents=True)
+            frame.write_bytes(b"\xff\xd8jpeg")
+            report = root / "report" / "ml-diagnostic-report.html"
+            html = render_report([
+                {
+                    "event_type": "ml_analysis", "job_id": "job-1", "frame_id": "frame-1", "agent_id": "agent-1",
+                    "captured_at": "2026-09-23T10:00:00Z", "storage_key": "frame/ab/frame.jpg",
+                    "source_video_name": "fragment-01.mp4", "source_video_started_at_seconds": 0,
+                    "source_video_ended_at_seconds": 20, "source_video_offset_seconds": 4.5,
+                    "analysis": {"processing_time_ms": 12.5, "poses": [{"track_id": 7, "keypoints": [{}, {}]}], "fall": {
+                        "detected": True, "status": "fall_confirmed", "track_id": 7, "candidate_rules": ["aspect_ratio=1.400"],
+                        "confirmation_rules": ["hip_downward_speed=150.0px/s"],
+                    }},
+                    "debug_image_path": "2026-09-23/frame-analysis.jpg",
+                },
+                {"event_type": "ml_job_persisted", "job_id": "job-1", "event_id": "event-1"},
+            ], root / "media", report, root / "debug")
+        self.assertIn("aspect_ratio=1.400", html)
+        self.assertIn("hip_downward_speed=150.0px/s", html)
+        self.assertIn("Кадр №", html)
+        self.assertIn("Найдено pose", html)
+        self.assertIn("Track ID", html)
+        self.assertIn("Observation №", html)
+        self.assertIn("Причина", html)
+        self.assertIn("Инференс, мс", html)
+        self.assertIn("Детекция", html)
+        self.assertIn("&quot;решение&quot;: &quot;ПАДЕНИЕ&quot;", html)
+        self.assertIn("&quot;track_id&quot;: 7", html)
+        self.assertIn("&quot;голоса кандидата&quot;: &quot;1&quot;", html)
+        self.assertIn("&quot;голоса подтверждения&quot;: &quot;1&quot;", html)
+        self.assertIn("&quot;люди (детектор)&quot;: 0", html)
+        self.assertIn(">7</td>", html)
+        self.assertIn(">1</td>", html)
+        self.assertIn("кадр недоступен", html)
+        self.assertIn("Видео-фрагмент: fragment-01.mp4", html)
+        self.assertIn('id="fragment-1"', html)
+
+    def test_media_storage_and_hashes_are_persistent_and_bounded(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            storage = FileSystemMediaStorage(Path(directory))
+            stored = storage.put("00000000-0000-0000-0000-000000000001", MediaKind.FRAME, ".jpg", b"\xff\xd8jpeg")
+            self.assertEqual(b"\xff\xd8jpeg", storage.read(stored.storage_key))
+            storage.delete(stored.storage_key)
+            self.assertFalse((Path(directory) / stored.storage_key).exists())
+
+    def test_password_and_token_hashes_do_not_store_raw_secrets(self) -> None:
+        encoded = password_hash("123456")
+        self.assertNotIn("123456", encoded)
+        self.assertTrue(password_matches("123456", encoded))
+        self.assertFalse(password_matches("654321", encoded))
+        self.assertNotEqual(token_hash("token", "pepper"), token_hash("token", "other-pepper"))

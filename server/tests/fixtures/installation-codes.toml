@@ -1,0 +1,4 @@
+[[installation]]
+code = "SMOKE-TEST-CODE"
+id = "smoke-household"
+name = "Smoke household"

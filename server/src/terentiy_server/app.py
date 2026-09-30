@@ -1,0 +1,123 @@
+"""Точка композиции и запуска API-процесса сервера.
+
+Здесь разрешено соединять инфраструктуру с application-service. В остальных
+модулях зависимости передаются явно, поэтому ни API, ни worker не знают, как
+создаются PostgreSQL engine, filesystem storage и секреты установки.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from terentiy_server.application.api import create_http_app
+from terentiy_server.application.installations import InstallationCodeRegistry
+from terentiy_server.application.services import AgentService, IdentityService, MlJobQueue, MobileReadService, PostgresMlJobQueue
+from terentiy_server.config.settings import ServerSettings, config_path_from_environment
+from terentiy_server.diagnostics.logging_setup import configure_logging
+from terentiy_server.persistence.database import check_database, create_database_engine, create_session_factory
+from terentiy_server.persistence.storage import FileSystemMediaStorage
+
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _build_infrastructure(
+    config_path: str | Path, process_name: str
+) -> tuple[ServerSettings, Engine, sessionmaker[Session], FileSystemMediaStorage]:
+    """Собрать общую для API и worker инфраструктуру из одного TOML.
+
+    Результат не содержит бизнес-сервисов: это позволяет двум независимым
+    процессам иметь одинаковые DB/storage settings, но разные ответственности.
+    """
+    settings = ServerSettings.from_file(config_path)
+    configure_logging(
+        settings.logging.level,
+        process_name=process_name,
+        console=settings.logging.console,
+        file_path=settings.logging.file_path_for(process_name),
+        max_bytes=settings.logging.max_bytes,
+        backup_count=settings.logging.backup_count,
+    )
+    engine = create_database_engine(settings.database)
+    sessions = create_session_factory(engine)
+    storage = FileSystemMediaStorage(settings.storage.root_directory)
+    return settings, engine, sessions, storage
+
+
+def build_api_components(
+    config_path: str | Path,
+) -> tuple[ServerSettings, Engine, IdentityService, AgentService, MobileReadService]:
+    """Собрать только сервисы HTTP-процесса; ML worker здесь не создаётся."""
+    settings, engine, sessions, storage = _build_infrastructure(config_path, "SERVER")
+    identity = IdentityService(sessions, InstallationCodeRegistry.from_file(settings.installation_codes.path), settings.security)
+    return settings, engine, identity, AgentService(sessions, storage, settings.http), MobileReadService(sessions, storage, settings.http)
+
+
+def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[ServerSettings, Engine, MlJobQueue]:
+    """Собрать только durable queue для worker с его уникальным owner ID.
+
+    ``worker_id`` записывается в lease: по нему очередь отличает владельца
+    упорядоченного потока кадров агента от остальных worker-процессов.
+    """
+    settings, engine, sessions, storage = _build_infrastructure(config_path, "WORKER")
+    return settings, engine, PostgresMlJobQueue(sessions, storage, settings.worker, settings.clips, worker_id)
+
+
+def create_app(config_path: str | Path | None = None) -> FastAPI:
+    """Собрать production ASGI-приложение для Uvicorn или другого ASGI-host.
+
+    Shutdown hook закрывает пул PostgreSQL после завершения ASGI lifecycle.
+    ``app.state`` хранит только инфраструктурные объекты для host/диагностики;
+    endpoints получают сервисы через замыкание ``create_http_app``.
+    """
+    settings, engine, identity, agents, mobile = build_api_components(config_path or config_path_from_environment())
+    app = create_http_app(identity, agents, mobile, lambda: check_database(identity.sessions))
+    app.state.settings = settings
+    app.state.engine = engine
+
+    @app.on_event("shutdown")
+    def dispose_engine() -> None:
+        LOGGER.info("HTTP API stopping")
+        engine.dispose()
+
+    @app.on_event("startup")
+    def log_startup() -> None:
+        LOGGER.info("HTTP API started | host=%s | port=%s", settings.http.host, settings.http.port)
+
+    return app
+
+
+def run(config_path: str | Path | None = None) -> None:
+    """Запустить ту же ASGI-фабрику через встроенный Uvicorn.
+
+    Цепочка console script: ``terentiy-server -> main -> run -> create_app ->
+    uvicorn.run``. Отдельной альтернативной сборки приложения здесь нет.
+    """
+    app = create_app(config_path)
+    settings: ServerSettings = app.state.settings
+    LOGGER.info("HTTP API starting | host=%s | port=%s", settings.http.host, settings.http.port)
+    uvicorn.run(
+        app,
+        host=settings.http.host,
+        port=settings.http.port,
+        log_config=None,
+        access_log=True,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Terentiy server API")
+    parser.add_argument("--config", type=Path, default=config_path_from_environment())
+    arguments = parser.parse_args()
+    run(arguments.config)
+
+
+if __name__ == "__main__":
+    main()

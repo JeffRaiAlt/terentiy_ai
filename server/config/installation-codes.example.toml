@@ -1,0 +1,6 @@
+# Copy to installation-codes.toml and replace all test values before deployment.
+
+[[installation]]
+code = "REPLACE-WITH-A-LONG-RANDOM-INSTALLATION-CODE"
+id = "household-demo"
+name = "Demo household"
