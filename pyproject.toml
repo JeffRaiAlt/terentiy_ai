@@ -7,7 +7,7 @@ name = "terentiy"
 version = "0.1.0"
 description = "Local-first person monitoring prototype"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 dependencies = [
     # ONNX Runtime поддерживает современный NumPy 2.
     "numpy>=2,<3",
