@@ -1,0 +1,28 @@
+# Copy to config/mobile.toml. It is local state and is ignored by Git.
+# This application talks to the server only through the public HTTP API.
+
+[logging]
+level = "INFO"
+console = true
+file_path = "../var/logs/mobile-emulator.log"
+max_bytes = 5242880
+backup_count = 3
+
+[server]
+base_url = "http://127.0.0.1:8080"
+request_timeout_seconds = 15
+
+[mobile]
+# A stable value represents one installed phone. Change it to create a second emulator.
+device_id = "${TERENTIY_MOBILE_DEVICE_ID:-mobile-emulator-01}"
+# Must be the same code configured on the server and used by the edge agent.
+# It may remain empty when this device has already been activated and only login is needed.
+installation_code = "${TERENTIY_MOBILE_INSTALLATION_CODE:-}"
+
+[state]
+# Contains only the issued bearer token and household ID; it never stores the PIN.
+session_path = "../var/state/mobile-session.json"
+
+[downloads]
+# Downloaded JPEG/MP4 evidence is saved here by the `download` command.
+directory = "../var/downloads"

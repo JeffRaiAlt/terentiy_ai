@@ -1,0 +1,17 @@
+[logging]
+level = "INFO"
+console = true
+
+[server]
+base_url = "http://127.0.0.1:18080"
+request_timeout_seconds = 10
+
+[mobile]
+device_id = "mobile-smoke-phone"
+installation_code = "SMOKE-TEST-CODE"
+
+[state]
+session_path = "../../var/smoke/mobile-session.json"
+
+[downloads]
+directory = "../../var/smoke/downloads"
