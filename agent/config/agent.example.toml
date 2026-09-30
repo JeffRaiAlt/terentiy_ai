@@ -1,0 +1,84 @@
+# Copy this file to config/agent.toml.  The local file is intentionally ignored by Git.
+# Secrets belong in environment variables, never in this file.
+
+[logging]
+level = "INFO"
+console = true
+file_path = "../var/logs/agent.log"
+max_bytes = 10485760
+backup_count = 5
+
+[server]
+# The agent knows the server only through its public HTTP API.
+base_url = "http://127.0.0.1:8080"
+request_timeout_seconds = 15
+
+[agent]
+name = "room-edge-01"
+camera_id = "camera-room-01"
+software_version = "0.2.0"
+installation_code = "${TERENTIY_INSTALLATION_CODE}"
+# Coordinator tick only: reconnect, fresh-frame observation, command polling
+# and due timers. It does not define JPEG upload or MP4 recording frequency.
+loop_idle_seconds = 0.05
+registration_retry_seconds = 5
+
+[state]
+# Device token received during registration and unfinished clip commands.
+identity_path = "../var/state/identity.json"
+pending_commands_path = "../var/state/pending-commands.json"
+
+[health]
+heartbeat_interval_seconds = 10
+# A newer frame must arrive within this period for stream_active=true.
+stream_stale_after_seconds = 10
+
+[camera]
+source = "rtsp" # rtsp | virtual
+rtsp_url = "${TERENTIY_RTSP_URL:-}"
+open_timeout_ms = 5000
+read_timeout_ms = 5000
+reconnect_delay_seconds = 5
+
+[virtual_camera]
+# Used only with camera.source = "virtual". Files are read by name in order
+# and replayed at their native FPS.
+directory = "../var/video-fragments"
+# false: stop after all files available at startup are processed.
+# true: wait for new files and process every fragment once (demo queue mode).
+loop = false
+# Optional: move a fully processed fragment here; empty keeps it in the inbox.
+# Set this for a restart-safe demo queue, otherwise old files are eligible again
+# after an agent restart.
+archive_directory = ""
+# Directory scan interval while loop=true waits for a new fragment.
+watch_interval_seconds = 1
+
+[frames]
+# Independent JPEG sampling frequency sent to the server; ML remains server-side.
+upload_interval_seconds = 1
+jpeg_quality = 85
+max_width = 1280
+max_height = 720
+# Frames wait here while the server is unavailable. Oldest frames are discarded at the limits.
+spool_directory = "../var/frame-spool"
+max_spool_size_mb = 1024
+max_pending_frames = 100
+upload_batch_size = 3
+
+[video_buffer]
+# Independent evidence-video sampling frequency. It is not tied to loop_idle_seconds
+# or frames.upload_interval_seconds; source FPS is an upper bound.
+enabled = true
+directory = "../var/video-buffer"
+clips_directory = "../var/clips"
+segment_duration_seconds = 2
+retention_seconds = 60
+max_size_mb = 2048
+fps = 15
+codec = "mp4v"
+
+[commands]
+poll_interval_seconds = 3
+poll_limit = 20
+retry_interval_seconds = 5

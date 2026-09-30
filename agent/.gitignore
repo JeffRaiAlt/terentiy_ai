@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+var/
+.env
+.env.local
+config/agent.toml

@@ -1,0 +1,5 @@
+opencv-python-headless<5,>=4.10
+python-dotenv<2,>=1.0
+
+[dev]
+pytest<9,>=8

@@ -1,9 +1,8 @@
+# Local edge-agent configuration. This file is intentionally excluded from Git.
 [logging]
-level = "INFO"
-# На рабочем агенте журнал обычно пишется только в файл.
+level = "DEBUG"
 console = false
 file_path = "../var/logs/agent.log"
-# При достижении лимита agent.log становится agent.log.1; храним N резервных файлов.
 max_bytes = 10485760
 backup_count = 5
 
@@ -15,28 +14,27 @@ camera_id = "camera-room-1"
 software_version = "0.1.0"
 installation_code = "TEST-INSTALLATION-CODE-001"
 heartbeat_interval_seconds = 5
-image_publish_interval_seconds = 5
+image_publish_interval_seconds = 2
 registration_poll_seconds = 2
 
 [agent.frame_source]
 # "camera" читает RTSP; "video_directory" последовательно эмулирует камеру видеофрагментами.
+#type = "video_directory"
 type = "camera"
 
 [agent.video_directory]
 path = "../var/video-fragments"
 
 [agent.camera]
-rtsp_url = "${TERENTIY_RTSP_URL:-}"
+rtsp_url = "rtsp://admin:Admin15_202627@192.168.1.133:554/1/1"
 open_timeout_ms = 5000
 read_timeout_ms = 5000
 
 [agent.ml]
-#yolo26n.pt  # nano
-#yolo26s.pt  # small
-#yolo26m.pt  # medium — текущий вариант
-#yolo26l.pt  # large
-#yolo26x.pt  # extra large
-weights = "../yolo26m.pt"
+# provider = "ultralytics"
+provider = "rtmdet"
+weights = "../rtmdet-m-person.onnx"
+#weights = "../yolo26m.pt"
 confidence_threshold = 0.25
 iou_threshold = 0.45
 image_size = 640
@@ -59,36 +57,33 @@ dilation_iterations = 2
 # - "onnx_rtmpose": RTMDet/YOLO person detector + RTMPose (использует onnx_person_detector, onnx_detector_weights, onnx_pose_weights).
 provider = "ultralytics"
 # Поле weights читают только ultralytics и mediapipe; для onnx_* оно не используется.
-weights = "../yolo26n-pose.pt"
+# Примеры: ../yolo26n-pose.pt, ../pose_landmarker_lite.task, ../pose_landmarker_heavy.task.
+
+weights = "../yolo26l-pose.pt"
+
 confidence_threshold = 0.15
-# Не рисовать и не логировать отдельные точки с confidence ниже этого порога.
 keypoint_confidence_threshold = 0.25
 iou_threshold = 0.45
-# Используют только ultralytics и onnx_rtmpose.
 image_size = 640
 # Используется только ultralytics; "auto" выбирает доступный accelerator.
 device = "auto"
-# Координаты позы снимаются независимо от motion и публикации на сервер.
-sample_interval_seconds = 0.5
-# На бою JPEG выключены; координаты keypoints всё равно пишутся в лог.
+sample_interval_seconds = 0.25
 diagnostic_enabled = true
 diagnostic_image_directory = "../var/pose-diagnostics"
-# После записи остаются только N самых новых pose-изображений.
-diagnostic_max_images = 30
-# Отсекает узкие ложные позы предметов, например тряпки на двери.
-min_keypoint_span_pixels = 80
-# Только provider = "mediapipe": количество поз и пороги собственных стадий MediaPipe.
-mediapipe_num_poses = 1
+diagnostic_max_images = 1000
+
+min_keypoint_span_pixels = 8
+mediapipe_num_poses = 2
 mediapipe_min_pose_detection_confidence = 0.5
 mediapipe_min_pose_presence_confidence = 0.5
 mediapipe_min_tracking_confidence = 0.5
-# Только provider = "ultralytics": присваивать pose-людям стабильный ID между кадрами.
-tracking_enabled = false
+# Только provider = "mediapipe": количество поз и пороги собственных стадий MediaPipe.
+tracking_enabled = true
 tracking_tracker = "bytetrack.yaml"
-# История нужна локальному analyzer-у; в JSONL сохраняются observations без изображений.
 tracking_history_seconds = 15
 tracking_observations_directory = "../var/pose-observations"
 # Только provider = "onnx_rtmpose". Допустимые detector-типы: "yolo" или "rtmdet".
+# Third-party RTMDet-M person ONNX, Apache-2.0; SHA256 A97C18335D99DE33662CAB14F865AF7732C38548B264F7083CEF9A8E9538D111.
 onnx_person_detector = "rtmdet"
 onnx_detector_weights = "../rtmdet-m-person.onnx"
 onnx_pose_weights = "../models/rtmpose-t/20230831/rtmpose_onnx/rtmpose-t_simcc-body7_pt-body7_420e-256x192-026a1439_20230504/end2end.onnx"
