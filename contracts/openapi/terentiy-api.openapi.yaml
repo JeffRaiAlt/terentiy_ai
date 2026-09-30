@@ -1,0 +1,409 @@
+openapi: 3.1.0
+info:
+  title: Terentiy API
+  version: 1.0.0
+  description: >-
+    The sole integration boundary between the independent Terentiy server,
+    edge agent and mobile emulator.
+servers:
+  - url: https://server.example.com
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          description: API and PostgreSQL are available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: PostgreSQL is unavailable.
+  /api/v1/mobile/activate:
+    post:
+      operationId: activateMobile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MobileActivationRequest'
+      responses:
+        '201':
+          description: Mobile device activated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MobileToken'
+        '401': { $ref: '#/components/responses/ServiceError' }
+        '409': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/mobile/login:
+    post:
+      operationId: loginMobile
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MobileLoginRequest'
+      responses:
+        '200':
+          description: New mobile bearer token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MobileToken'
+        '401': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/activate:
+    post:
+      operationId: activateAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentActivationRequest'
+      responses:
+        '201':
+          description: Agent activated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentToken'
+        '401': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents:
+    get:
+      operationId: listAgents
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Agents belonging to the caller's household.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentList'
+        '401': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/{agent_id}/status:
+    put:
+      operationId: updateAgentStatus
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentStatusInput'
+      responses:
+        '200':
+          description: Heartbeat persisted.
+        '403': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/{agent_id}/frames:
+    post:
+      operationId: ingestFrame
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [metadata, image]
+              properties:
+                metadata:
+                  type: string
+                  description: JSON encoding of FrameMetadata.
+                image:
+                  type: string
+                  format: binary
+      responses:
+        '202':
+          description: Frame stored and ML job queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FrameAccepted'
+        '409': { $ref: '#/components/responses/ServiceError' }
+        '413': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/{agent_id}/commands:
+    get:
+      operationId: pollAgentCommands
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Commands that remain visible until acknowledgement.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommandList'
+  /api/v1/agents/{agent_id}/commands/{command_id}/ack:
+    post:
+      operationId: acknowledgeAgentCommand
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/CommandId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommandAcknowledgement'
+      responses:
+        '200':
+          description: Command state persisted.
+  /api/v1/agents/{agent_id}/clips:
+    post:
+      operationId: ingestClip
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [metadata, clip]
+              properties:
+                metadata:
+                  type: string
+                  description: JSON encoding of ClipMetadata.
+                clip:
+                  type: string
+                  format: binary
+      responses:
+        '202':
+          description: MP4 clip stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaAccepted'
+  /api/v1/events:
+    get:
+      operationId: listFallEvents
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: agent_id
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Confirmed fall events in caller's household.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FallEventList'
+  /api/v1/media/{media_id}:
+    get:
+      operationId: downloadMedia
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: media_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: JPEG or MP4 media for a caller-authorized event.
+          content:
+            image/jpeg: {}
+            video/mp4: {}
+        '404': { $ref: '#/components/responses/ServiceError' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+  parameters:
+    AgentId:
+      name: agent_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CommandId:
+      name: command_id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    ServiceError:
+      description: Stable application error.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Health:
+      type: object
+      required: [status, database]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        database: { type: string, enum: [ok, unavailable] }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+    MobileActivationRequest:
+      type: object
+      required: [installation_code, device_id, pin]
+      properties:
+        installation_code: { type: string }
+        device_id: { type: string }
+        pin: { type: string, pattern: '^\d{6}$' }
+    MobileLoginRequest:
+      type: object
+      required: [device_id, pin]
+      properties:
+        device_id: { type: string }
+        pin: { type: string, pattern: '^\d{6}$' }
+    MobileToken:
+      type: object
+      required: [access_token, token_type, household_id]
+      properties:
+        access_token: { type: string }
+        token_type: { type: string, const: bearer }
+        household_id: { type: string }
+    AgentActivationRequest:
+      type: object
+      required: [installation_code, agent_name, camera_id, software_version]
+      properties:
+        installation_code: { type: string }
+        agent_name: { type: string }
+        camera_id: { type: string }
+        software_version: { type: string }
+    AgentToken:
+      type: object
+      required: [agent_id, device_token]
+      properties:
+        agent_id: { type: string, format: uuid }
+        device_token: { type: string }
+    AgentStatusInput:
+      type: object
+      required: [reported_at, agent_online, camera_connected, stream_active, queue_size, software_version]
+      properties:
+        reported_at: { type: string, format: date-time }
+        agent_online: { type: boolean }
+        camera_connected: { type: boolean }
+        stream_active: { type: boolean }
+        queue_size: { type: integer, minimum: 0 }
+        software_version: { type: string }
+        last_frame_at: { type: [string, 'null'], format: date-time }
+    FrameMetadata:
+      type: object
+      required: [frame_id, camera_id, captured_at, width, height]
+      properties:
+        frame_id: { type: string, format: uuid }
+        camera_id: { type: string }
+        captured_at: { type: string, format: date-time }
+        width: { type: integer, minimum: 1 }
+        height: { type: integer, minimum: 1 }
+        source_video_name:
+          type: string
+          description: Optional filename of a virtual-camera fragment.
+        source_video_started_at_seconds:
+          type: number
+          minimum: 0
+          description: Optional virtual timeline boundary for the fragment.
+        source_video_ended_at_seconds:
+          type: number
+          minimum: 0
+        source_video_offset_seconds:
+          type: number
+          minimum: 0
+          description: Optional position of this frame inside the fragment.
+    FrameAccepted:
+      type: object
+      required: [frame_id, job_id, status, idempotent]
+      properties:
+        frame_id: { type: string, format: uuid }
+        job_id: { type: string, format: uuid }
+        status: { type: string, const: accepted }
+        idempotent: { type: boolean }
+    UploadClipCommand:
+      type: object
+      required: [id, type, payload]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, const: upload_clip }
+        payload:
+          type: object
+          required: [event_id, captured_at, before_seconds, after_seconds]
+          properties:
+            event_id: { type: string, format: uuid }
+            captured_at: { type: string, format: date-time }
+            before_seconds: { type: number, minimum: 0 }
+            after_seconds: { type: number, minimum: 0 }
+            source_video_name:
+              type: string
+              description: Present for virtual-camera evidence; the agent uploads this original MP4.
+            source_video_started_at_seconds: { type: number, minimum: 0 }
+            source_video_ended_at_seconds: { type: number, minimum: 0 }
+            source_video_offset_seconds: { type: number, minimum: 0 }
+    CommandList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/UploadClipCommand' }
+    CommandAcknowledgement:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [completed, failed] }
+        result: { type: object, additionalProperties: true }
+        error_code: { type: string }
+        error_message: { type: string }
+    ClipMetadata:
+      type: object
+      required: [command_id, event_id, captured_at, started_at, ended_at]
+      properties:
+        command_id: { type: string, format: uuid }
+        event_id: { type: string, format: uuid }
+        captured_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+    MediaAccepted:
+      type: object
+      required: [media_id, status, idempotent]
+      properties:
+        media_id: { type: string, format: uuid }
+        status: { type: string, const: accepted }
+        idempotent: { type: boolean }
+    AgentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { type: object, additionalProperties: true }
+    FallEventList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, agent_id, frame_id, frame_media_id, captured_at, status, clip_media_id]
+            properties:
+              id: { type: string, format: uuid }
+              agent_id: { type: string, format: uuid }
+              frame_id: { type: string, format: uuid }
+              frame_media_id: { type: string, format: uuid }
+              captured_at: { type: string, format: date-time }
+              status: { type: string }
+              analysis: { type: object, additionalProperties: true }
+              clip_media_id: { type: string, format: uuid }
