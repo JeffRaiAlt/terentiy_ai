@@ -1,5 +1,5 @@
-# Copy this file to config/agent.toml.  The local file is intentionally ignored by Git.
-# Secrets belong in environment variables, never in this file.
+# Скопируйте этот файл в config/agent.toml. Локальный файл намеренно исключён из Git.
+# Секреты задавайте в переменных окружения, но не храните в этом файле.
 
 [logging]
 level = "INFO"
@@ -9,7 +9,7 @@ max_bytes = 10485760
 backup_count = 5
 
 [server]
-# The agent knows the server only through its public HTTP API.
+# Агент обращается к серверу только через его публичный HTTP API.
 base_url = "http://127.0.0.1:8080"
 request_timeout_seconds = 15
 
@@ -18,57 +18,61 @@ name = "room-edge-01"
 camera_id = "camera-room-01"
 software_version = "0.2.0"
 installation_code = "${TERENTIY_INSTALLATION_CODE}"
-# Coordinator tick only: reconnect, fresh-frame observation, command polling
-# and due timers. It does not define JPEG upload or MP4 recording frequency.
+# Интервал цикла координатора: переподключение, проверка свежести кадра, опрос
+# команд и запуск задач по расписанию. Не определяет частоту отправки JPEG или записи MP4.
 loop_idle_seconds = 0.05
 registration_retry_seconds = 5
 
 [state]
-# Device token received during registration and unfinished clip commands.
+# Токен устройства, полученный при активации, и незавершённые команды загрузки клипов.
 identity_path = "../var/state/identity.json"
 pending_commands_path = "../var/state/pending-commands.json"
 
 [health]
 heartbeat_interval_seconds = 10
-# A newer frame must arrive within this period for stream_active=true.
+# Для RTSP за это время должен прийти новый кадр, иначе stream_active=false и
+# агент переподключит зависший поток. К virtual/inbox-источнику не применяется:
+# пустой каталог — штатное ожидание следующего фрагмента.
 stream_stale_after_seconds = 10
 
 [camera]
-source = "rtsp" # rtsp | virtual
+source = "rtsp" # rtsp — камера; virtual — локальный каталог видеофрагментов
 rtsp_url = "${TERENTIY_RTSP_URL:-}"
 open_timeout_ms = 5000
 read_timeout_ms = 5000
 reconnect_delay_seconds = 5
 
 [virtual_camera]
-# Used only with camera.source = "virtual". Files are read by name in order
-# and replayed at their native FPS.
+# Используется только при camera.source = "virtual". Файлы читаются по имени
+# в лексикографическом порядке и воспроизводятся с исходной частотой кадров.
 directory = "../var/video-fragments"
-# false: stop after all files available at startup are processed.
-# true: wait for new files and process every fragment once (demo queue mode).
+# false: завершить агент после обработки файлов, доступных при запуске.
+# true: ждать новые файлы и обработать каждый фрагмент ровно один раз (очередь для демо).
 loop = false
-# Optional: move a fully processed fragment here; empty keeps it in the inbox.
-# Set this for a restart-safe demo queue, otherwise old files are eligible again
-# after an agent restart.
+# Необязательно: переносить сюда полностью обработанный фрагмент; пустое значение
+# оставляет его во входном каталоге. Для очереди, устойчивой к перезапуску, укажите
+# этот каталог — иначе после перезапуска прежние файлы могут быть обработаны снова.
 archive_directory = ""
-# Directory scan interval while loop=true waits for a new fragment.
+# Интервал сканирования каталога во время ожидания нового фрагмента при loop=true.
 watch_interval_seconds = 1
 
 [frames]
-# Independent JPEG sampling frequency sent to the server; ML remains server-side.
+# Шаг отправки JPEG на сервер; для virtual это шаг по времени исходного MP4,
+# для RTSP — интервал по реальному времени. ML выполняется на стороне сервера.
 upload_interval_seconds = 1
 jpeg_quality = 85
 max_width = 1280
 max_height = 720
-# Frames wait here while the server is unavailable. Oldest frames are discarded at the limits.
+# Здесь хранятся кадры на время недоступности сервера. При достижении лимитов
+# удаляются самые старые кадры.
 spool_directory = "../var/frame-spool"
 max_spool_size_mb = 1024
 max_pending_frames = 100
 upload_batch_size = 3
 
 [video_buffer]
-# Independent evidence-video sampling frequency. It is not tied to loop_idle_seconds
-# or frames.upload_interval_seconds; source FPS is an upper bound.
+# Независимая частота выборки кадров для видео-доказательств. Она не связана с
+# loop_idle_seconds или frames.upload_interval_seconds; FPS источника — верхняя граница.
 enabled = true
 directory = "../var/video-buffer"
 clips_directory = "../var/clips"

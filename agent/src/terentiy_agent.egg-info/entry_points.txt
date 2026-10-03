@@ -1,2 +1,0 @@
-[console_scripts]
-terentiy-agent = terentiy_agent.app:main

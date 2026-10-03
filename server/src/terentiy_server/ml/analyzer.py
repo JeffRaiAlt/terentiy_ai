@@ -75,7 +75,12 @@ class ServerFrameAnalyzer:
         self._pose_model = create_pose_detector(config.pose, config.device)
         self._next_track_id = 1
         self._tracks: dict[str, dict[int, _Track]] = defaultdict(dict)
-        self._last_fall_at: dict[str, datetime] = {}
+        # Cooldown относится к одному наблюдаемому человеку, а не ко всей
+        # камере: разные люди могут упасть одновременно или последовательно.
+        self._last_fall_at: dict[tuple[str, int], datetime] = {}
+        # В virtual replay шкала rules может начаться заново после рестарта
+        # агента. Это отдельное состояние от времени реального события.
+        self._last_rule_time_by_agent: dict[str, datetime] = {}
 
     def _create_candidate_rules(self) -> tuple[PoseRule, ...]:
         """Собрать включённые правила положения из декларативной конфигурации."""
@@ -119,7 +124,10 @@ class ServerFrameAnalyzer:
         # Привязка pose к прошлому bbox создаёт устойчивый track_id, затем rules
         # получают историю только этого человека, а не всех людей в кадре.
         observations = self._build_observations(item, poses)
-        fall = self._detect_fall(item.agent_id, observations)
+        # Cooldown — продуктовая защита от дубликатов событий. Он должен идти
+        # по реальному времени захвата кадра, а не по времени внутри MP4,
+        # которое используется только для физических скоростей pose-правил.
+        fall = self._detect_fall(item.agent_id, item.captured_at, observations)
         # Это публичный сохранённый контракт captured_frames.analysis_json.
         # Округление уменьшает размер JSON, не меняя точности, нужной правилам:
         # правила уже вычислены по исходным float до этой сериализации.
@@ -273,6 +281,8 @@ class ServerFrameAnalyzer:
         а track без совпадения удаляется после четырёх кадров. Это дешёвый
         tracker без отдельной ML-модели, достаточный для короткой истории правил.
         """
+        rule_at = self._rule_time(item)
+        self._reset_rewound_agent_timeline(item.agent_id, rule_at)
         tracks = self._tracks[item.agent_id]
         unmatched = set(range(len(poses)))
         assignments: dict[int, int] = {}
@@ -301,7 +311,6 @@ class ServerFrameAnalyzer:
         observations: list[PoseObservation] = []
         # History ограничена временем, а не числом кадров: частота камеры может
         # меняться, но физический интервал правила должен остаться постоянным.
-        rule_at = self._rule_time(item)
         cutoff = rule_at - timedelta(seconds=self.config.tracking_history_seconds)
         for index, (bbox, keypoints) in enumerate(poses):
             track_id = assignments.get(index)
@@ -316,6 +325,27 @@ class ServerFrameAnalyzer:
             track.observations.append(observation)
             observations.append(observation)
         return observations
+
+    def _reset_rewound_agent_timeline(self, agent_id: str, rule_at: datetime) -> None:
+        """Начать новую virtual-сессию, если её шкала времени пошла назад.
+
+        Restart агента создаёт новую шкалу MP4 с нуля, хотя worker продолжает
+        жить и помнить старые track/cooldown. Смешивать две такие сессии нельзя:
+        история ломает скоростные правила, а cooldown способен подавить первое
+        новое падение. Для реальной камеры это также безопасная реакция на
+        откат часов камеры.
+        """
+        previous = self._last_rule_time_by_agent.get(agent_id)
+        if previous is not None and rule_at < previous:
+            LOGGER.info(
+                "Pose rule timeline rewound; resetting agent tracking state | "
+                "agent_id=%s | previous=%s | current=%s",
+                agent_id, utc_iso(previous), utc_iso(rule_at),
+            )
+            self._tracks[agent_id].clear()
+            for key in [key for key in self._last_fall_at if key[0] == agent_id]:
+                del self._last_fall_at[key]
+        self._last_rule_time_by_agent[agent_id] = rule_at
 
     @staticmethod
     def _rule_time(item: MlWorkItem) -> datetime:
@@ -343,7 +373,9 @@ class ServerFrameAnalyzer:
                 return datetime.fromtimestamp(timeline, tz=timezone.utc)
         return item.captured_at
 
-    def _detect_fall(self, agent_id: str, observations: list[PoseObservation]) -> dict[str, Any]:
+    def _detect_fall(
+        self, agent_id: str, event_at: datetime, observations: list[PoseObservation],
+    ) -> dict[str, Any]:
         """Применить двухступенчатые правила к новым observations кадра.
 
         Возвращается первое подтверждённое/подозрительное наблюдение: один кадр
@@ -378,8 +410,13 @@ class ServerFrameAnalyzer:
                     "confirmation_votes": len(confirmation_matches),
                     "confirmation_votes_required": self.rules.minimum_confirmation_votes,
                 }
-            last_fall_at = self._last_fall_at.get(agent_id)
-            if last_fall_at and observation.captured_at - last_fall_at < timedelta(seconds=self.config.fall_cooldown_seconds):
+            cooldown_key = (agent_id, observation.track_id)
+            last_fall_at = self._last_fall_at.get(cooldown_key)
+            elapsed = event_at - last_fall_at if last_fall_at else None
+            if (
+                elapsed is not None
+                and timedelta() <= elapsed < timedelta(seconds=self.config.fall_cooldown_seconds)
+            ):
                 return {
                     "detected": False,
                     "status": FallDecisionStatus.COOLDOWN,
@@ -391,7 +428,7 @@ class ServerFrameAnalyzer:
                     "confirmation_votes": len(confirmation_matches),
                     "confirmation_votes_required": self.rules.minimum_confirmation_votes,
                 }
-            self._last_fall_at[agent_id] = observation.captured_at
+            self._last_fall_at[cooldown_key] = event_at
             return {
                 "detected": True,
                 "status": FallDecisionStatus.FALL_CONFIRMED,

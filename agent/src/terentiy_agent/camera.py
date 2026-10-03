@@ -56,6 +56,11 @@ class RtspCameraSource:
         self._reader_running = False
 
     @property
+    def is_continuous_stream(self) -> bool:
+        """RTSP must continuously produce frames while it is connected."""
+        return True
+
+    @property
     def connected(self) -> bool:
         with self._lock:
             return self._reader_running and self._capture is not None
@@ -202,6 +207,11 @@ class VideoDirectoryCameraSource:
         return self._cv2 is not None
 
     @property
+    def is_continuous_stream(self) -> bool:
+        """A fragment inbox is allowed to be idle between independent files."""
+        return False
+
+    @property
     def exhausted(self) -> bool:
         """Whether a non-looping replay has reached its final fragment."""
         return self._exhausted
@@ -233,7 +243,10 @@ class VideoDirectoryCameraSource:
             raise CameraError("opencv-python-headless is required for virtual camera") from error
         directory = self._config.directory
         directory.mkdir(parents=True, exist_ok=True)
-        self._cv2, self._timeline_start, self._next_scan_at = cv2, 0.0, 0.0
+        # ``close()`` may be called by the runtime while it recovers from an
+        # unrelated condition.  The virtual timeline describes this agent
+        # session, not one decoder instance, so it must survive reconnects.
+        self._cv2, self._next_scan_at = cv2, 0.0
         if not self._open_next():
             if not self._config.loop:
                 self.close()

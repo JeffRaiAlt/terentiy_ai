@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import uuid
@@ -73,6 +74,8 @@ class EdgeAgent:
         self._next_heartbeat = 0.0
         self._next_command_poll = 0.0
         self._next_command_processing = 0.0
+        self._next_jpeg_at = 0.0
+        self._next_virtual_jpeg_source_time: float | None = None
         self._operational_workers_started = False
 
     def run(self) -> None:
@@ -141,7 +144,6 @@ class EdgeAgent:
             else self.settings.frames.upload_interval_seconds
         )
         last_marker: tuple[int, datetime] | None = None
-        next_jpeg_at = 0.0
         while not self._video_stop.is_set():
             try:
                 frame = self.camera.read_latest(
@@ -154,13 +156,54 @@ class EdgeAgent:
                         self.video_buffer.append(frame.image, frame.captured_at)
                     self._last_frame_at = frame.captured_at
                     self._last_frame_monotonic = time.monotonic()
-                    if self._activated.is_set() and time.monotonic() >= next_jpeg_at:
+                    if self._activated.is_set() and self._is_frame_upload_due(frame, time.monotonic()):
                         self._queue_frame(frame.image, frame.captured_at, frame)
-                        next_jpeg_at = time.monotonic() + self.settings.frames.upload_interval_seconds
                     last_marker = marker
             except Exception as error:
                 LOGGER.exception("Video recorder deferred | error=%s", error)
             self._video_stop.wait(period)
+
+    def _is_frame_upload_due(self, frame: Any, monotonic_now: float) -> bool:
+        """Вернуть, должен ли кадр попасть в outbox.
+
+        RTSP живёт на настенных часах: его timestamp источника не определяет
+        заранее известную последовательность. У virtual-камеры такая шкала есть
+        в metadata MP4, поэтому именно она задаёт отбор кадров. Благодаря этому
+        повторный прогон одного ролика отправляет те же source positions даже
+        при другой загрузке CPU, сети или worker-а.
+        """
+        interval = self.settings.frames.upload_interval_seconds
+        source_time = self._virtual_source_time(frame)
+        if source_time is None:
+            self._next_virtual_jpeg_source_time = None
+            if monotonic_now < self._next_jpeg_at:
+                return False
+            self._next_jpeg_at = monotonic_now + interval
+            return True
+
+        next_source_time = self._next_virtual_jpeg_source_time
+        # Откат означает начало новой virtual-сессии после reconnect/restart.
+        if next_source_time is None or source_time < next_source_time - interval:
+            next_source_time = source_time
+        if source_time + 1e-9 < next_source_time:
+            self._next_virtual_jpeg_source_time = next_source_time
+            return False
+        # Если sampling thread пропустил несколько целевых позиций, один
+        # доступный source frame представляет ближайшую следующую позицию; не
+        # ставим один и тот же JPEG в очередь несколько раз.
+        skipped_steps = int(math.floor((source_time - next_source_time) / interval + 1e-9)) + 1
+        self._next_virtual_jpeg_source_time = next_source_time + skipped_steps * interval
+        return True
+
+    @staticmethod
+    def _virtual_source_time(frame: Any) -> float | None:
+        """Вернуть непрерывное время MP4 только для валидного virtual-кадра."""
+        start = getattr(frame, "source_video_started_at_seconds", None)
+        offset = getattr(frame, "source_video_offset_seconds", None)
+        if not isinstance(start, (int, float)) or not isinstance(offset, (int, float)):
+            return None
+        source_time = float(start) + float(offset)
+        return source_time if math.isfinite(source_time) and source_time >= 0 else None
 
     def _start_upload_worker(self) -> None:
         """Send durable outbox entries without ever blocking camera sampling."""
@@ -195,9 +238,11 @@ class EdgeAgent:
 
     def _monitor_camera(self, monotonic_now: float) -> None:
         """Coordinator only handles stale-stream recovery; it never reads images."""
-        # Directory watch mode is deliberately idle between demo fragments.
-        # It is not a broken/stale RTSP stream and must remain connected.
-        if bool(getattr(self.camera, "waiting_for_fragment", False)):
+        # A directory inbox has no requirement to continuously produce frames:
+        # its last timestamp can legitimately be old when the next fragment
+        # arrives.  Treating that interval as a stale RTSP stream can close a
+        # just-opened fragment before the sampler reads its first frame.
+        if not bool(getattr(self.camera, "is_continuous_stream", True)):
             return
         if self.camera.connected and self._last_frame_monotonic is not None:
             if monotonic_now - self._last_frame_monotonic > self.settings.health.stream_stale_after_seconds:

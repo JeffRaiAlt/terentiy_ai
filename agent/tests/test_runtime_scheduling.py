@@ -112,14 +112,14 @@ class RuntimeSchedulingTests(unittest.TestCase):
         self.assertEqual(0, video_buffer.append.call_count)
         self.assertEqual(0, outbox.enqueue.call_count)
 
-    def test_waiting_virtual_camera_is_not_reconnected_as_a_stale_stream(self) -> None:
+    def test_virtual_camera_is_not_reconnected_as_a_stale_stream(self) -> None:
         settings = SimpleNamespace(
             health=SimpleNamespace(stream_stale_after_seconds=10),
             agent=SimpleNamespace(camera_id="camera"),
         )
         camera = Mock()
         camera.connected = True
-        camera.waiting_for_fragment = True
+        camera.is_continuous_stream = False
         identity_store, command_store = Mock(), Mock()
         identity_store.load.return_value = AgentIdentity("agent", "token")
         command_store.load.return_value = []
@@ -129,6 +129,30 @@ class RuntimeSchedulingTests(unittest.TestCase):
         agent._monitor_camera(100)
 
         camera.close.assert_not_called()
+
+    def test_virtual_frame_upload_schedule_uses_source_time_not_wall_clock(self) -> None:
+        settings = SimpleNamespace(
+            frames=SimpleNamespace(upload_interval_seconds=0.25),
+            agent=SimpleNamespace(camera_id="camera"),
+        )
+        identity_store, command_store = Mock(), Mock()
+        identity_store.load.return_value = AgentIdentity("agent", "token")
+        command_store.load.return_value = []
+        agent = EdgeAgent(
+            settings, Mock(), Mock(), Mock(), Mock(), Mock(), identity_store, command_store
+        )
+        frame_at = lambda offset: CapturedFrame(
+            object(), datetime.now(timezone.utc), int(offset * 100 + 1),
+            "fall.mp4", 0.0, 10.0, offset,
+        )
+
+        selected = [
+            offset
+            for offset, wall_time in ((0.0, 3.0), (0.1, 30.0), (0.25, 31.0), (0.4, 70.0), (0.5, 99.0))
+            if agent._is_frame_upload_due(frame_at(offset), wall_time)
+        ]
+
+        self.assertEqual([0.0, 0.25, 0.5], selected)
 
     def test_virtual_source_mp4_is_uploaded_whole_without_waiting_for_buffer_interval(self) -> None:
         settings = SimpleNamespace(agent=SimpleNamespace(camera_id="camera"))

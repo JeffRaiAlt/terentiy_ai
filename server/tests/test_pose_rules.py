@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import unittest
 
+from terentiy_server.ml.analyzer import ServerFrameAnalyzer, _Track
 from terentiy_server.ml.fall_rules import AngularVelocityFallRule, HipDownwardSpeedFallRule
 from terentiy_server.ml.pose_rules import AspectRatioPositionRule, BodyOrientationPositionRule
 from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleContext
@@ -61,3 +64,55 @@ class PoseRuleTests(unittest.TestCase):
             "hip_downward_speed=100.0px/s >= 90.0px/s",
             HipDownwardSpeedFallRule(90, 2, 0.2).evaluate(context(current, (earlier, nearest, current))),
         )
+
+    def test_cooldown_uses_real_time_and_is_scoped_to_track(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        virtual_first = observation(seconds=20)
+        virtual_after_agent_restart = PoseObservation(
+            datetime.fromtimestamp(15, tz=timezone.utc), 2, virtual_first.bbox_xyxy,
+            virtual_first.keypoints,
+        )
+        event_at = BASE_TIME + timedelta(minutes=1)
+
+        first = analyzer._detect_fall("agent", event_at, [virtual_first])
+        other_person = analyzer._detect_fall(
+            "agent", event_at + timedelta(seconds=1), [virtual_after_agent_restart]
+        )
+        duplicate = analyzer._detect_fall(
+            "agent", event_at + timedelta(seconds=2), [virtual_first]
+        )
+
+        self.assertTrue(first["detected"])
+        self.assertTrue(other_person["detected"])
+        self.assertEqual("cooldown", duplicate["status"])
+
+    def test_timeline_rewind_clears_agent_tracks_and_cooldown(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        agent_id = "agent"
+        analyzer._tracks[agent_id][1] = _Track((0, 0, 1, 1), 0, deque())
+        analyzer._last_fall_at[(agent_id, 1)] = BASE_TIME
+        analyzer._last_rule_time_by_agent[agent_id] = BASE_TIME + timedelta(seconds=20)
+
+        analyzer._reset_rewound_agent_timeline(agent_id, BASE_TIME + timedelta(seconds=15))
+
+        self.assertEqual({}, analyzer._tracks[agent_id])
+        self.assertNotIn((agent_id, 1), analyzer._last_fall_at)
+
+    @staticmethod
+    def _fall_analyzer(cooldown_seconds: float) -> ServerFrameAnalyzer:
+        """Создать минимальный analyzer для проверки state-only cooldown логики."""
+        analyzer = object.__new__(ServerFrameAnalyzer)
+        analyzer.config = SimpleNamespace(fall_cooldown_seconds=cooldown_seconds)
+        analyzer.rules = SimpleNamespace(
+            minimum_candidate_votes=1, minimum_confirmation_votes=1,
+        )
+        analyzer._tracks = defaultdict(dict)
+        analyzer._last_fall_at = {}
+        analyzer._last_rule_time_by_agent = {}
+        analyzer._candidate_matches = lambda current, history: ["position"]
+        analyzer._confirmation_matches = lambda current, history: ["motion"]
+        for track_id in (1, 2):
+            analyzer._tracks["agent"][track_id] = _Track(
+                (0, 0, 100, 100), 0, deque(),
+            )
+        return analyzer

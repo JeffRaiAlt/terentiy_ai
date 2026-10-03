@@ -69,3 +69,33 @@ class VirtualCameraWatchTests(unittest.TestCase):
                 self.assertEqual(archive / "demo-01.mp4", camera.resolve_source_video("demo-01.mp4"))
                 self.assertTrue(camera.connected)
                 self.assertFalse(camera.exhausted)
+
+    def test_reconnect_keeps_the_fragment_timeline(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            inbox = Path(directory) / "inbox"
+            inbox.mkdir()
+            (inbox / "first.mp4").write_bytes(b"video")
+            camera = VideoDirectoryCameraSource(
+                SimpleNamespace(
+                    directory=inbox,
+                    loop=True,
+                    archive_directory=None,
+                    watch_interval_seconds=0,
+                )
+            )
+            with patch.dict(sys.modules, {"cv2": _FakeCv2}):
+                camera.connect()
+                first = camera.read_latest(1)
+                self.assertIsNotNone(first)
+                camera._next_frame_at = 0
+                camera.read_latest(1)
+                self.assertEqual(0.1, camera._timeline_start)
+
+                camera.close()
+                (inbox / "second.mp4").write_bytes(b"video")
+                camera.connect()
+                second = camera.read_latest(1)
+
+        self.assertIsNotNone(second)
+        self.assertEqual(0.1, second.source_video_started_at_seconds)
+        self.assertFalse(camera.is_continuous_stream)
