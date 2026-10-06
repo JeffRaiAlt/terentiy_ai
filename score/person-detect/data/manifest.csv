@@ -1,0 +1,4 @@
+clip_id,video_file,fps,n_frames,lighting,pose,distance,occlusion,distractors,people,room
+0001,0001.mp4,25,150,artificial,standing|crouching,medium,none,furniture,one,bedroom
+0002,0002.mp4,25,180,artificial,standing|crouching,medium,none,furniture,one,bedroom
+0003,0003.mp4,25,160,artificial,standing|lying,medium,none,furniture,one,office

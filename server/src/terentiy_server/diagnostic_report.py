@@ -90,7 +90,14 @@ def _pose_candidates(analysis: dict[str, Any], poses: list[object]) -> str:
     rejected = diagnostics.get("rejected_by_rule")
     if not isinstance(rejected, dict) or not rejected:
         return f"{escape(str(accepted))} / {escape(str(raw))}"
-    details = ", ".join(f"{escape(str(rule))}: {escape(str(count))}" for rule, count in rejected.items())
+    labels = {
+        "MinimumKeypointSpanRule.initial": "слишком малый размах keypoints у новой детекции (строгий порог)",
+        "MinimumKeypointSpanRule.tracked": "слишком малый размах keypoints у уже отслеживаемого человека (пониженный порог)",
+    }
+    details = ", ".join(
+        f"{escape(labels.get(str(rule), str(rule)))}: {escape(str(count))}"
+        for rule, count in rejected.items()
+    )
     return f"{escape(str(accepted))} / {escape(str(raw))}<br><span class=note>отброшено: {details}</span>"
 
 

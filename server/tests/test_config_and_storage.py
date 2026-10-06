@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from terentiy_server.config.settings import ServerSettings
 from terentiy_server.domain.types import MediaKind, PersonProvider, PoseProvider
 from terentiy_server.diagnostics.sink import JsonlMlDiagnosticSink
-from terentiy_server.diagnostic_report import render_report
+from terentiy_server.diagnostic_report import _pose_candidates, render_report
 from terentiy_server.ml.analyzer import ServerFrameAnalyzer
 from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
 from terentiy_server.persistence.storage import FileSystemMediaStorage
@@ -135,8 +135,8 @@ class ServerSettingsTests(unittest.TestCase):
         analyzer = object.__new__(ServerFrameAnalyzer)
         analyzer.config = SimpleNamespace(pose=SimpleNamespace(
             top_down_crop_margin_ratio=0.2, keypoint_confidence_threshold=0.25,
-            minimum_keypoint_span_pixels=1,
-        ))
+        ), tracking_iou_threshold=0.2)
+        analyzer.rules = SimpleNamespace(keypoint_span_initial_pixels=1, keypoint_span_tracked_pixels=1)
         pose = PoseCandidate(None, 0.9, (
             ProviderKeypoint("left_hip", 2, 3, 0.8), ProviderKeypoint("right_hip", 4, 5, 0.8),
         ))
@@ -156,6 +156,17 @@ class ServerSettingsTests(unittest.TestCase):
 
 
 class StorageAndSecurityTests(unittest.TestCase):
+    def test_pose_rejection_labels_explain_keypoint_span_hysteresis(self) -> None:
+        analysis = {"pose_diagnostics": {"raw_candidates": 2, "accepted_candidates": 0, "rejected_by_rule": {
+            "MinimumKeypointSpanRule.initial": 1,
+            "MinimumKeypointSpanRule.tracked": 1,
+        }}}
+
+        rendered = _pose_candidates(analysis, [])
+
+        self.assertIn("слишком малый размах keypoints у новой детекции (строгий порог): 1", rendered)
+        self.assertIn("слишком малый размах keypoints у уже отслеживаемого человека (пониженный порог): 1", rendered)
+
     def test_ml_diagnostics_are_append_only_jsonl_partitioned_by_date(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             sink = JsonlMlDiagnosticSink(Path(directory), "worker-1")

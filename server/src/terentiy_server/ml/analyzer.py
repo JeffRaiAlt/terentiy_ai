@@ -88,7 +88,12 @@ class ServerFrameAnalyzer:
         if self.rules.aspect_enabled:
             rules.append(AspectRatioPositionRule(self.rules.aspect_minimum_ratio))
         if self.rules.orientation_enabled:
-            rules.append(BodyOrientationPositionRule(self.rules.orientation_window, self.rules.orientation_terminal_angle, self.rules.orientation_total_change, self.rules.orientation_maximum_backward))
+            rules.append(BodyOrientationPositionRule(
+                self.rules.orientation_window_seconds,
+                self.rules.orientation_terminal_angle,
+                self.rules.orientation_total_change,
+                self.rules.orientation_maximum_backward,
+            ))
         return tuple(rules)
 
     def _create_confirmation_rules(self) -> tuple[PoseRule, ...]:
@@ -99,9 +104,14 @@ class ServerFrameAnalyzer:
                 self.rules.vertical_minimum_speed,
                 self.rules.vertical_comparison_interval_seconds,
                 self.rules.vertical_comparison_tolerance_seconds,
+                self.rules.vertical_maximum_current_to_reference_scale_ratio,
             ))
         if self.rules.angular_enabled:
-            rules.append(AngularVelocityFallRule(self.rules.angular_terminal_angle, self.rules.angular_minimum_speed))
+            rules.append(AngularVelocityFallRule(
+                self.rules.angular_terminal_angle,
+                self.rules.angular_measurement_window_seconds,
+                self.rules.angular_minimum_speed,
+            ))
         return tuple(rules)
 
     def analyze(self, item: MlWorkItem, jpeg: bytes) -> tuple[dict[str, Any], bool]:
@@ -120,7 +130,10 @@ class ServerFrameAnalyzer:
         # а pose даёт keypoints, по которым считаются правила падения.
         person_candidates = self._person_model.detect(image)
         people = self._people_json(person_candidates)
-        poses, pose_diagnostics = self._detect_poses(image, person_candidates)
+        # Сбросить историю до применения hysteresis: кадр из перезапущенного
+        # virtual replay не должен получить пониженный порог старой сессии.
+        self._reset_rewound_agent_timeline(item.agent_id, self._rule_time(item))
+        poses, pose_diagnostics = self._detect_poses(image, person_candidates, item.agent_id)
         # Привязка pose к прошлому bbox создаёт устойчивый track_id, затем rules
         # получают историю только этого человека, а не всех людей в кадре.
         observations = self._build_observations(item, poses)
@@ -205,7 +218,7 @@ class ServerFrameAnalyzer:
         return [{"bbox_xyxy": [round(value, 2) for value in item.bbox_xyxy], "confidence": round(item.confidence, 4)} for item in people]
 
     def _detect_poses(
-        self, image: Any, people: list[PersonCandidate]
+        self, image: Any, people: list[PersonCandidate], agent_id: str | None = None,
     ) -> tuple[list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]], dict[str, Any]]:
         """Запустить pose внутри bbox каждого человека и вернуть общие координаты.
 
@@ -215,7 +228,10 @@ class ServerFrameAnalyzer:
         поэтому смена pose-provider не дестабилизирует track_id.
         """
         result: list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]] = []
-        raw_candidates, rejected_by_rule = 0, {"MinimumKeypointSpanRule": 0}
+        raw_candidates, rejected_by_rule = 0, {
+            "MinimumKeypointSpanRule.initial": 0,
+            "MinimumKeypointSpanRule.tracked": 0,
+        }
         for person in people:
             crop, left, top = self._crop_person(image, person.bbox_xyxy)
             if crop is None:
@@ -230,9 +246,10 @@ class ServerFrameAnalyzer:
                 continue
             raw_candidates += len(candidates)
             candidates = [filter_keypoint_confidence(candidate, self.config.pose.keypoint_confidence_threshold) for candidate in candidates]
+            minimum_span, span_rule_name = self._keypoint_span_threshold(agent_id, person.bbox_xyxy)
             before_span_filter = len(candidates)
-            candidates = [candidate for candidate in candidates if has_minimum_keypoint_span(candidate, self.config.pose.minimum_keypoint_span_pixels)]
-            rejected_by_rule["MinimumKeypointSpanRule"] += before_span_filter - len(candidates)
+            candidates = [candidate for candidate in candidates if has_minimum_keypoint_span(candidate, minimum_span)]
+            rejected_by_rule[span_rule_name] += before_span_filter - len(candidates)
             if not candidates:
                 continue
             selected = max(candidates, key=lambda candidate: candidate.confidence)
@@ -242,6 +259,15 @@ class ServerFrameAnalyzer:
             ))
         rejected = {name: count for name, count in rejected_by_rule.items() if count}
         return result, {"raw_candidates": raw_candidates, "accepted_candidates": len(result), "rejected_by_rule": rejected}
+
+    def _keypoint_span_threshold(
+        self, agent_id: str | None, bbox: tuple[float, float, float, float],
+    ) -> tuple[float, str]:
+        """Выбрать строгий или удерживающий порог по истории bbox этого агента."""
+        tracks = self._tracks.get(agent_id, {}) if agent_id is not None else {}
+        if any(self._iou(track.bbox_xyxy, bbox) >= self.config.tracking_iou_threshold for track in tracks.values()):
+            return self.rules.keypoint_span_tracked_pixels, "MinimumKeypointSpanRule.tracked"
+        return self.rules.keypoint_span_initial_pixels, "MinimumKeypointSpanRule.initial"
 
     def _crop_person(self, image: Any, bbox: tuple[float, float, float, float]) -> tuple[Any | None, int, int]:
         """Вырезать bbox с настраиваемым запасом, не выходя за границы JPEG."""
@@ -306,7 +332,7 @@ class ServerFrameAnalyzer:
         for track_id, track in list(tracks.items()):
             if track_id not in used_tracks:
                 track.missed += 1
-                if track.missed > 4:
+                if track.missed > self.config.tracking_max_consecutive_pose_misses:
                     del tracks[track_id]
         observations: list[PoseObservation] = []
         # History ограничена временем, а не числом кадров: частота камеры может
@@ -451,12 +477,18 @@ class ServerFrameAnalyzer:
 
     def _candidate_matches(self, current: PoseObservation, history: tuple[PoseObservation, ...]) -> list[str]:
         """Применить независимые статические правила положения тела."""
-        context = RuleContext(current, history, self.config.pose.keypoint_confidence_threshold)
+        context = RuleContext(
+            current, history, self.config.pose.keypoint_confidence_threshold,
+            self.rules.body_axis_minimum_length_ratio,
+        )
         return [match for rule in self._candidate_rules if (match := rule.evaluate(context)) is not None]
 
     def _confirmation_matches(self, current: PoseObservation, history: tuple[PoseObservation, ...]) -> list[str]:
         """Применить независимые динамические правила подтверждения падения."""
-        context = RuleContext(current, history, self.config.pose.keypoint_confidence_threshold)
+        context = RuleContext(
+            current, history, self.config.pose.keypoint_confidence_threshold,
+            self.rules.body_axis_minimum_length_ratio,
+        )
         return [match for rule in self._confirmation_rules if (match := rule.evaluate(context)) is not None]
 
     @staticmethod

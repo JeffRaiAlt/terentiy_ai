@@ -1,0 +1,26 @@
+[evaluation]
+# Только этот режим допустим для baseline person-detect.
+frame_selection = "every_source_frame"
+manifest = "../../data/manifest.csv"
+videos_directory = "../../data/videos"
+annotations_directory = "../../data/annotations/presence/V1"
+# Необязательная покадровая bbox-разметка CVAT. При отсутствии XML
+# сохраняется и считается только presence-метрика.
+cvat_annotations_directory = "../../data/annotations/cvat/V1"
+
+[bbox]
+# Детекция засчитывается как найденный человек, если IoU с CVAT bbox не ниже порога.
+iou_threshold = 0.4
+
+[output]
+runs_directory = "../../runs"
+
+[artifacts]
+# Сохранять каждый кадр, где person detector нашёл хотя бы один bbox.
+# На копии кадра рисуются bbox и confidence; файлы: runs/<run-id>/detections/.
+save_detection_frames = true
+jpeg_quality = 90
+
+[validation]
+# Допустимое абсолютное отклонение container FPS от manifest.csv.
+fps_tolerance = 0.001

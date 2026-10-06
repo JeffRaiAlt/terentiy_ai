@@ -156,7 +156,6 @@ class PoseModelConfig:
     weights: Path
     confidence_threshold: float
     keypoint_confidence_threshold: float
-    minimum_keypoint_span_pixels: float
     iou_threshold: float
     image_size: int
     mediapipe_num_poses: int
@@ -176,6 +175,7 @@ class MlConfig:
     pose: PoseModelConfig
     rules_path: Path
     tracking_history_seconds: float
+    tracking_max_consecutive_pose_misses: int
     tracking_iou_threshold: float
     fall_cooldown_seconds: float
 
@@ -314,7 +314,6 @@ class ServerSettings:
                     weights=_path(config_path, str(pose.get("weights", "../models/pose.pt"))),
                     confidence_threshold=float(pose.get("confidence_threshold", 0.2)),
                     keypoint_confidence_threshold=float(pose.get("keypoint_confidence_threshold", 0.25)),
-                    minimum_keypoint_span_pixels=float(pose.get("minimum_keypoint_span_pixels", 8)),
                     iou_threshold=float(pose.get("iou_threshold", 0.45)),
                     image_size=int(_positive(int(pose.get("image_size", 640)), "ml.pose.image_size")),
                     mediapipe_num_poses=int(_positive(int(pose.get("mediapipe_num_poses", 1)), "ml.pose.mediapipe_num_poses")),
@@ -327,6 +326,7 @@ class ServerSettings:
                 ),
                 rules_path=_path(config_path, str(ml["rules_path"])),
                 tracking_history_seconds=float(_positive(float(ml.get("tracking_history_seconds", 15)), "ml.tracking_history_seconds")),
+                tracking_max_consecutive_pose_misses=int(_positive(int(ml.get("tracking_max_consecutive_pose_misses", 4)), "ml.tracking_max_consecutive_pose_misses")),
                 tracking_iou_threshold=float(ml.get("tracking_iou_threshold", 0.2)),
                 fall_cooldown_seconds=float(_positive(float(ml.get("fall_cooldown_seconds", 30)), "ml.fall_cooldown_seconds", zero_allowed=True)),
             ),
@@ -345,8 +345,6 @@ class ServerSettings:
             raise ValueError("ml.pose.confidence_threshold must be between 0 and 1")
         if not 0 <= settings.ml.pose.keypoint_confidence_threshold <= 1:
             raise ValueError("ml.pose.keypoint_confidence_threshold must be between 0 and 1")
-        if settings.ml.pose.minimum_keypoint_span_pixels <= 0:
-            raise ValueError("ml.pose.minimum_keypoint_span_pixels must be positive")
         if settings.ml.pose.top_down_crop_margin_ratio < 0:
             raise ValueError("ml.pose.top_down_crop_margin_ratio must be non-negative")
         for value, name in ((settings.ml.pose.iou_threshold, "ml.pose.iou_threshold"), (settings.ml.pose.mediapipe_min_pose_detection_confidence, "ml.pose.mediapipe_min_pose_detection_confidence"), (settings.ml.pose.mediapipe_min_pose_presence_confidence, "ml.pose.mediapipe_min_pose_presence_confidence"), (settings.ml.pose.mediapipe_min_tracking_confidence, "ml.pose.mediapipe_min_tracking_confidence")):

@@ -32,6 +32,7 @@ stale_job_after_seconds = 60
 device = "cpu"
 rules_path = "../../config/fall-rules.toml"
 tracking_history_seconds = 15
+tracking_max_consecutive_pose_misses = 4
 tracking_iou_threshold = 0.2
 fall_cooldown_seconds = 30
 

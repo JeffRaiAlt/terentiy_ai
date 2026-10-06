@@ -40,6 +40,7 @@ class RuleContext:
     current: PoseObservation
     history: Sequence[PoseObservation]
     keypoint_confidence_threshold: float
+    body_axis_minimum_length_ratio: float = 0.15
 
 
 class PoseRule(ABC):

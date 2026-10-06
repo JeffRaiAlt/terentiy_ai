@@ -2,8 +2,11 @@
 # Секреты задавайте в переменных окружения, но не храните в этом файле.
 
 [logging]
+# Уровень журналирования: DEBUG, INFO, WARNING, ERROR или CRITICAL.
 level = "INFO"
+# Печатать журнал также в stdout процесса/контейнера.
 console = true
+# Путь к журналу агента, максимальный размер файла в байтах и число архивов ротации.
 file_path = "../var/logs/agent.log"
 max_bytes = 10485760
 backup_count = 5
@@ -11,16 +14,20 @@ backup_count = 5
 [server]
 # Агент обращается к серверу только через его публичный HTTP API.
 base_url = "http://127.0.0.1:8080"
+# Таймаут одного HTTP-запроса к серверу в секундах.
 request_timeout_seconds = 15
 
 [agent]
+# Отображаемое имя агента, ID камеры и версия ПО, передаваемые при регистрации и heartbeat.
 name = "room-edge-01"
 camera_id = "camera-room-01"
 software_version = "0.2.0"
+# Код установки из окружения: используется только для первичной активации или повторной регистрации.
 installation_code = "${TERENTIY_INSTALLATION_CODE}"
 # Интервал цикла координатора: переподключение, проверка свежести кадра, опрос
 # команд и запуск задач по расписанию. Не определяет частоту отправки JPEG или записи MP4.
 loop_idle_seconds = 0.05
+# Задержка перед следующей попыткой регистрации, если сервер недоступен или активация не удалась.
 registration_retry_seconds = 5
 
 [state]
@@ -29,6 +36,7 @@ identity_path = "../var/state/identity.json"
 pending_commands_path = "../var/state/pending-commands.json"
 
 [health]
+# Интервал отправки heartbeat на сервер в секундах.
 heartbeat_interval_seconds = 10
 # Для RTSP за это время должен прийти новый кадр, иначе stream_active=false и
 # агент переподключит зависший поток. К virtual/inbox-источнику не применяется:
@@ -36,10 +44,14 @@ heartbeat_interval_seconds = 10
 stream_stale_after_seconds = 10
 
 [camera]
-source = "rtsp" # rtsp — камера; virtual — локальный каталог видеофрагментов
+# Источник видеопотока: rtsp — камера; virtual — локальный каталог MP4-фрагментов.
+source = "rtsp"
+# RTSP URL из окружения; для source = "virtual" не используется.
 rtsp_url = "${TERENTIY_RTSP_URL:-}"
+# Таймауты открытия RTSP-потока и ожидания одного кадра в миллисекундах.
 open_timeout_ms = 5000
 read_timeout_ms = 5000
+# Пауза перед переподключением к недоступной или зависшей RTSP-камере в секундах.
 reconnect_delay_seconds = 5
 
 [virtual_camera]
@@ -60,13 +72,16 @@ watch_interval_seconds = 1
 # Шаг отправки JPEG на сервер; для virtual это шаг по времени исходного MP4,
 # для RTSP — интервал по реальному времени. ML выполняется на стороне сервера.
 upload_interval_seconds = 1
+# Качество JPEG от 1 до 100: выше — лучше изображение и больше сетевой трафик.
 jpeg_quality = 85
+# Верхние границы размера JPEG перед отправкой; 0 отключает ограничение соответствующего измерения.
 max_width = 1280
 max_height = 720
 # Здесь хранятся кадры на время недоступности сервера. При достижении лимитов
 # удаляются самые старые кадры.
 spool_directory = "../var/frame-spool"
 max_spool_size_mb = 1024
+# Максимальное число ожидающих JPEG и размер одной отправляемой пачки.
 max_pending_frames = 100
 upload_batch_size = 3
 
@@ -74,15 +89,20 @@ upload_batch_size = 3
 # Независимая частота выборки кадров для видео-доказательств. Она не связана с
 # loop_idle_seconds или frames.upload_interval_seconds; FPS источника — верхняя граница.
 enabled = true
+# Каталоги кольцевого видеобуфера и готовых временных clip-файлов.
 directory = "../var/video-buffer"
 clips_directory = "../var/clips"
+# Длительность одного MP4-сегмента, срок хранения буфера и его максимальный размер в МБ.
 segment_duration_seconds = 2
 retention_seconds = 60
 max_size_mb = 2048
+# Частота кадров и fourcc-кодек MP4-сегментов. FPS источника является верхней границей.
 fps = 15
 codec = "mp4v"
 
 [commands]
+# Интервал опроса команд сервера, максимум команд в одном ответе и интервал повтора
+# незавершённой обработки/загрузки clip в секундах.
 poll_interval_seconds = 3
 poll_limit = 20
 retry_interval_seconds = 5

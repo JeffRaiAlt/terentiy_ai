@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 from terentiy_server.ml.providers import PoseCandidate
@@ -13,8 +14,9 @@ def filter_keypoint_confidence(candidate: PoseCandidate, threshold: float) -> Po
 
 
 def has_minimum_keypoint_span(candidate: PoseCandidate, minimum_span_pixels: float) -> bool:
-    """Отклонить пустой или слишком узкий скелет, как прежний edge PoseRuleEngine."""
+    """Отклонить пустой или слишком малый скелет по диагонали keypoint bbox."""
     if not candidate.keypoints:
         return False
     xs = [point.x for point in candidate.keypoints]
-    return max(xs) - min(xs) >= minimum_span_pixels
+    ys = [point.y for point in candidate.keypoints]
+    return math.hypot(max(xs) - min(xs), max(ys) - min(ys)) >= minimum_span_pixels
