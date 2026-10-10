@@ -1,0 +1,23 @@
+[evaluation]
+# CSV с описанием роликов, относительно этого файла.
+manifest = "../../data/manifest.csv"
+# Каталог исходных MP4, относительно этого файла.
+videos_directory = "../../data/videos"
+# CSV с ground truth событий падения.
+annotations_file = "../../data/annotations/fall/V1/events.csv"
+# Изолированный снимок ML-конфигурации этого evaluator-а. Его SHA-256
+# сохраняется в run.json; production-конфиг сервера не изменяется.
+server_config = "server.toml"
+# Выполнять production-конвейер на каждом исходном кадре MP4.
+frame_selection = "every_source_frame"
+# Тревога засчитывается, если она пришла не раньше первого касания пола и
+# не позднее этого числа исходных кадров после него.
+max_detection_delay_frames = 30
+
+[output]
+# Каталог производных артефактов запусков.
+runs_directory = "../../runs"
+
+[validation]
+# Допустимое абсолютное отклонение container FPS от manifest.csv.
+fps_tolerance = 0.001

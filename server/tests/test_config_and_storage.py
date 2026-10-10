@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import csv
 import json
 import tempfile
 import unittest
@@ -12,14 +13,48 @@ from unittest.mock import Mock, patch
 from terentiy_server.config.settings import ServerSettings
 from terentiy_server.domain.types import MediaKind, PersonProvider, PoseProvider
 from terentiy_server.diagnostics.sink import JsonlMlDiagnosticSink
-from terentiy_server.diagnostic_report import _pose_candidates, render_report
+from terentiy_server.diagnostic_report import (_pose_candidates, export_feature_rows,
+                                               feature_fieldnames, render_report, run)
 from terentiy_server.ml.analyzer import ServerFrameAnalyzer
-from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
+from terentiy_server.ml.providers import (PersonCandidate, PoseCandidate, ProviderKeypoint,
+                                          _non_maximum_suppression, _onnx_execution_providers, create_person_detector,
+                                          create_pose_detector)
 from terentiy_server.persistence.storage import FileSystemMediaStorage
 from terentiy_server.security.hashing import password_hash, password_matches, token_hash
 
 
 class ServerSettingsTests(unittest.TestCase):
+    def test_onnx_provider_order_obeys_requested_device(self) -> None:
+        self.assertEqual(["CPUExecutionProvider"], _onnx_execution_providers("cpu"))
+        self.assertEqual(
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            _onnx_execution_providers("cuda:0"),
+        )
+        self.assertEqual(
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            _onnx_execution_providers("auto"),
+        )
+        with self.assertRaisesRegex(ValueError, "Unsupported ONNX device"):
+            _onnx_execution_providers("mps")
+
+    def test_nms_removes_lower_confidence_overlapping_person_bbox(self) -> None:
+        strongest = PersonCandidate((10, 10, 110, 110), 0.9)
+        duplicate = PersonCandidate((15, 15, 105, 105), 0.6)
+        separate = PersonCandidate((200, 10, 300, 110), 0.7)
+
+        result = _non_maximum_suppression([duplicate, separate, strongest], 0.45)
+
+        self.assertEqual([strongest, separate], result)
+
+    def test_nms_keeps_partially_overlapping_people_below_threshold(self) -> None:
+        first = PersonCandidate((0, 0, 100, 100), 0.9)
+        second = PersonCandidate((60, 0, 160, 100), 0.8)
+
+        self.assertEqual(
+            [first, second],
+            _non_maximum_suppression([first, second], 0.45),
+        )
+
     def test_local_environment_file_supplies_missing_values(self) -> None:
         project = Path(__file__).resolve().parents[1]
         source = (project / "config" / "server.example.toml").read_text(encoding="utf-8")
@@ -156,6 +191,76 @@ class ServerSettingsTests(unittest.TestCase):
 
 
 class StorageAndSecurityTests(unittest.TestCase):
+    def test_feature_export_has_fixed_schema_and_preserves_rule_metadata(self) -> None:
+        record = {
+            "event_type": "ml_analysis", "frame_id": "frame-1", "agent_id": "agent-1",
+            "camera_id": "camera-1", "captured_at": "2026-10-06T10:00:00Z",
+            "analysis": {
+                "rule_configuration": {"fingerprint": "rules-123"},
+                "fall": {
+                    "status": "candidate", "detected": False,
+                    "track_reports": [{
+                        "track_id": 7, "status": "candidate",
+                        "candidate_score": 0.8, "minimum_candidate_score": 1.0,
+                        "confirmation_score": 0.0, "minimum_confirmation_score": 1.0,
+                        "rule_results": [{
+                            "rule": "angular_velocity", "stage": "candidate", "value": 80.0,
+                            "unit": "deg/s", "threshold": 60.0, "margin": 1 / 3,
+                            "score": 1.0, "weight": 0.75, "passed": False,
+                            "skip_reason": "terminal_angle_below_threshold", "parameters": {"terminal_angle": 55.0},
+                        }],
+                    }],
+                },
+            },
+        }
+        without_rules = {
+            "event_type": "ml_analysis", "frame_id": "frame-2", "agent_id": "agent-1",
+            "analysis": {"rule_configuration": {"fingerprint": "rules-456"}, "fall": {"track_reports": [{"track_id": 8}]}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first.csv"
+            second = Path(directory) / "second.csv"
+            export_feature_rows([record], first)
+            export_feature_rows([without_rules], second)
+            with first.open(encoding="utf-8", newline="") as stream:
+                first_reader = csv.DictReader(stream)
+                first_fields = first_reader.fieldnames
+                first_rows = list(first_reader)
+            with second.open(encoding="utf-8", newline="") as stream:
+                second_fields = csv.DictReader(stream).fieldnames
+
+        self.assertEqual(feature_fieldnames(), first_fields)
+        self.assertEqual(first_fields, second_fields)
+        self.assertEqual("rules-123", first_rows[0]["configuration_fingerprint"])
+        self.assertEqual("80.0", first_rows[0]["candidate.angular_velocity.value"])
+        self.assertEqual("deg/s", first_rows[0]["candidate.angular_velocity.unit"])
+        self.assertEqual("60.0", first_rows[0]["candidate.angular_velocity.threshold"])
+        self.assertEqual(str(1 / 3), first_rows[0]["candidate.angular_velocity.margin"])
+        self.assertEqual("0.75", first_rows[0]["candidate.angular_velocity.weight"])
+        self.assertEqual("terminal_angle_below_threshold", first_rows[0]["candidate.angular_velocity.skip_reason"])
+        self.assertEqual('{"terminal_angle": 55.0}', first_rows[0]["candidate.angular_velocity.parameters"])
+        self.assertIn("confirmation.head_at_hip.skip_reason", first_fields)
+
+    def test_diagnostic_run_writes_requested_feature_csv(self) -> None:
+        project = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            diagnostics = root / "diagnostics"
+            diagnostics.mkdir()
+            html = root / "report.html"
+            features = root / "features.csv"
+            with patch.dict(os.environ, {
+                "TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy",
+                "TERENTIY_TOKEN_PEPPER": "test-pepper",
+            }, clear=False):
+                result = run(project / "tests" / "fixtures" / "server.toml", diagnostics, html, features)
+
+            self.assertEqual(html, result)
+            self.assertTrue(html.is_file())
+            self.assertTrue(features.is_file())
+            with features.open(encoding="utf-8", newline="") as stream:
+                self.assertEqual(feature_fieldnames(), csv.DictReader(stream).fieldnames)
+
     def test_pose_rejection_labels_explain_keypoint_span_hysteresis(self) -> None:
         analysis = {"pose_diagnostics": {"raw_candidates": 2, "accepted_candidates": 0, "rejected_by_rule": {
             "MinimumKeypointSpanRule.initial": 1,
@@ -170,7 +275,11 @@ class StorageAndSecurityTests(unittest.TestCase):
     def test_ml_diagnostics_are_append_only_jsonl_partitioned_by_date(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             sink = JsonlMlDiagnosticSink(Path(directory), "worker-1")
-            sink.append("ml_analysis", {"agent_id": "agent-1", "fall_detected": False, "analysis": {"fall": {"candidate_rules": []}}})
+            sink.append("ml_analysis", {"agent_id": "agent-1", "fall_detected": False, "analysis": {"fall": {
+                "candidate_score": 0.0, "candidate_score_required": 1.0,
+                "confirmation_score": 0.0, "confirmation_score_required": 1.0,
+                "track_reports": [],
+            }}})
             paths = list(Path(directory).rglob("*.jsonl"))
             self.assertEqual(1, len(paths))
             rows = [json.loads(line) for line in paths[0].read_text(encoding="utf-8").splitlines()]
@@ -192,32 +301,45 @@ class StorageAndSecurityTests(unittest.TestCase):
                     "source_video_name": "fragment-01.mp4", "source_video_started_at_seconds": 0,
                     "source_video_ended_at_seconds": 20, "source_video_offset_seconds": 4.5,
                     "analysis": {"processing_time_ms": 12.5, "poses": [{"track_id": 7, "keypoints": [{}, {}]}], "fall": {
-                        "detected": True, "status": "fall_confirmed", "track_id": 7, "candidate_rules": ["aspect_ratio=1.400"],
-                        "confirmation_rules": ["hip_downward_speed=150.0px/s"],
+                        "detected": True, "status": "fall_confirmed", "track_id": 7,
+                        "candidate_score": 1.0, "candidate_score_required": 1.0,
+                        "confirmation_score": 1.0, "confirmation_score_required": 1.0,
+                        "track_reports": [{
+                            "track_id": 7, "status": "fall_confirmed",
+                            "candidate_score": 1.0, "confirmation_score": 1.0,
+                            "minimum_candidate_score": 1.0, "minimum_confirmation_score": 1.0,
+                            "rule_results": [
+                                {"rule": "angular_velocity", "stage": "candidate", "value": 80.0,
+                                 "unit": "deg/s", "threshold": 60.0, "passed": True, "score": 1.0, "weight": 1.0},
+                                {"rule": "terminal_body_angle", "stage": "confirmation", "value": 70.0,
+                                 "unit": "deg", "threshold": 55.0, "passed": True, "score": 1.0, "weight": 1.0},
+                            ],
+                        }],
                     }},
                     "debug_image_path": "2026-09-23/frame-analysis.jpg",
                 },
                 {"event_type": "ml_job_persisted", "job_id": "job-1", "event_id": "event-1"},
             ], root / "media", report, root / "debug")
-        self.assertIn("aspect_ratio=1.400", html)
-        self.assertIn("hip_downward_speed=150.0px/s", html)
         self.assertIn("Кадр №", html)
         self.assertIn("Найдено pose", html)
         self.assertIn("Track ID", html)
-        self.assertIn("Observation №", html)
+        self.assertNotIn("Observation №", html)
         self.assertIn("Причина", html)
         self.assertIn("Инференс, мс", html)
         self.assertIn("Детекция", html)
         self.assertIn("&quot;решение&quot;: &quot;ПАДЕНИЕ&quot;", html)
         self.assertIn("&quot;track_id&quot;: 7", html)
-        self.assertIn("&quot;голоса кандидата&quot;: &quot;1&quot;", html)
-        self.assertIn("&quot;голоса подтверждения&quot;: &quot;1&quot;", html)
+        self.assertIn("&quot;оценка кандидата&quot;: &quot;1.0 / 1.0&quot;", html)
+        self.assertIn("&quot;оценка подтверждения&quot;: &quot;1.0 / 1.0&quot;", html)
         self.assertIn("&quot;люди (детектор)&quot;: 0", html)
+        self.assertIn("правила не оценивались", html)
+        self.assertNotIn("&quot;rule_results&quot;", html)
         self.assertIn(">7</td>", html)
         self.assertIn(">1</td>", html)
         self.assertIn("кадр недоступен", html)
         self.assertIn("Видео-фрагмент: fragment-01.mp4", html)
         self.assertIn('id="fragment-1"', html)
+        self.assertIn("Конфигурация правил текущего запуска", html)
 
     def test_media_storage_and_hashes_are_persistent_and_bounded(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

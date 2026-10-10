@@ -229,21 +229,6 @@ def render_settings_table(metadata: dict[str, Any], bbox_iou_threshold: float) -
     )
 
 
-def render_multiple_box_frames(summary: dict[str, Any]) -> str:
-    frames = summary["multiple_box_frames"]
-    if not frames:
-        return "<p>Кадров с несколькими bbox нет.</p>"
-    rows = "".join(
-        f"<tr><td>{escape(str(item['clip_id']))}</td><td>{display(item['frame_index'])}</td>"
-        f"<td>{display(item['bbox_count'])}</td></tr>"
-        for item in frames
-    )
-    return (
-        "<table><thead><tr><th>Ролик</th><th>Кадр</th><th>bbox детектора</th>"
-        f"</tr></thead><tbody>{rows}</tbody></table>"
-    )
-
-
 def scenario_coverage(metadata: dict[str, Any]) -> dict[str, dict[str, list[str]]] | None:
     taxonomy = metadata.get("scenario_taxonomy")
     if not isinstance(taxonomy, dict):
@@ -334,11 +319,6 @@ def render_report(result: dict[str, Any], metadata: dict[str, Any]) -> str:
             "Выход детектора: количество рамок",
             "Все ролики", detection_summary["overall"], detection_summary["per_clip"], detection_columns,
         )
-        + "<section><h2>Кадры с несколькими bbox детектора</h2>"
-        "<p>Одна такая рамка не обязательно ошибочна: детектор может увидеть нескольких людей. "
-        "Для роликов с одной CVAT-рамкой дополнительный bbox обычно учитывается как FP.</p>"
-        + render_multiple_box_frames(detection_summary["overall"])
-        + "</section>"
         + "<p><strong>Presence — резервная метрика без CVAT.</strong> Она проверяет только: "
         "есть ли в кадре хоть одна детекция и есть ли в разметке хоть один человек. "
         "Положение рамки не учитывается, поэтому для CVAT-размеченных роликов это "

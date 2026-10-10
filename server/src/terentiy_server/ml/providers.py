@@ -75,6 +75,31 @@ class PoseDetector(ABC):
     def detect(self, image: Any) -> list[PoseCandidate]: ...
 
 
+def _bbox_iou(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> float:
+    """Return intersection-over-union for two XYXY bounding boxes."""
+    left, top = max(first[0], second[0]), max(first[1], second[1])
+    right, bottom = min(first[2], second[2]), min(first[3], second[3])
+    intersection = max(0.0, right - left) * max(0.0, bottom - top)
+    first_area = max(0.0, first[2] - first[0]) * max(0.0, first[3] - first[1])
+    second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
+    union = first_area + second_area - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def _non_maximum_suppression(
+    candidates: list[PersonCandidate], iou_threshold: float,
+) -> list[PersonCandidate]:
+    """Keep the highest-confidence bbox from each overlapping person group."""
+    kept: list[PersonCandidate] = []
+    for candidate in sorted(candidates, key=lambda item: item.confidence, reverse=True):
+        if all(_bbox_iou(candidate.bbox_xyxy, item.bbox_xyxy) <= iou_threshold for item in kept):
+            kept.append(candidate)
+    return kept
+
+
 def _require_file(path: Path, label: str) -> None:
     """Дать короткую детерминированную ошибку до импорта/запуска ML backend."""
     if not path.is_file():
@@ -94,6 +119,22 @@ def _select_device(requested: str) -> str:
         return "cuda:0"
     mps = getattr(torch.backends, "mps", None)
     return "mps" if mps is not None and mps.is_available() else "cpu"
+
+
+def _onnx_execution_providers(requested: str) -> list[str]:
+    """Вернуть порядок ONNX Runtime providers согласно ML device.
+
+    ``cpu`` остаётся явным безопасным режимом. Для ``cuda``/``cuda:0`` и
+    ``auto`` сначала пробуется CUDA, а CPU остаётся штатным fallback, если
+    GPU недоступна или конкретная ONNX-модель не поддерживает её execution
+    provider.
+    """
+    normalized = requested.strip().lower()
+    if normalized == "cpu":
+        return ["CPUExecutionProvider"]
+    if normalized in {"", "auto"} or normalized.startswith("cuda"):
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    raise ValueError(f"Unsupported ONNX device: {requested!r}; use cpu, auto or cuda[:N]")
 
 
 class UltralyticsPersonDetector(PersonDetector):
@@ -118,14 +159,16 @@ class UltralyticsPersonDetector(PersonDetector):
 
 class OnnxRtmdetPersonDetector(PersonDetector):
     """Adapter ONNX RTMDet с letterbox preprocessing и обратным масштабированием."""
-    def __init__(self, config: PersonModelConfig, _device: str) -> None:
+    def __init__(self, config: PersonModelConfig, device: str) -> None:
         _require_file(config.weights, "RTMDet")
         try:
             import onnxruntime as ort
         except ImportError as error:
             raise RuntimeError("Install the 'ml-onnx' extra for provider rtmdet") from error
         self.config = config
-        self.session = ort.InferenceSession(str(config.weights), providers=["CPUExecutionProvider"])
+        self.session = ort.InferenceSession(
+            str(config.weights), providers=_onnx_execution_providers(device),
+        )
 
     @property
     def name(self) -> str: return "onnx-rtmdet-person"
@@ -141,7 +184,8 @@ class OnnxRtmdetPersonDetector(PersonDetector):
         canvas[top:top + resized.shape[0], left:left + resized.shape[1]] = resized
         tensor = ((canvas.astype(np.float32) - [103.53, 116.28, 123.675]) / [57.375, 57.12, 58.395]).transpose(2, 0, 1)[None].astype(np.float32)
         output = self.session.run(None, {self.session.get_inputs()[0].name: tensor})[0][0]
-        return [PersonCandidate(((float(x1)-left)/scale, (float(y1)-top)/scale, (float(x2)-left)/scale, (float(y2)-top)/scale), float(score)) for x1, y1, x2, y2, score in output if float(score) >= self.config.confidence_threshold]
+        candidates = [PersonCandidate(((float(x1)-left)/scale, (float(y1)-top)/scale, (float(x2)-left)/scale, (float(y2)-top)/scale), float(score)) for x1, y1, x2, y2, score in output if float(score) >= self.config.confidence_threshold]
+        return _non_maximum_suppression(candidates, self.config.iou_threshold)
 
 
 class UltralyticsPoseDetector(PoseDetector):
@@ -221,7 +265,8 @@ class OnnxRtmposeDetector(PoseDetector):
         canvas = np.full((size, size, 3), 114, dtype=np.uint8); top, left = (size - resized.shape[0]) // 2, (size - resized.shape[1]) // 2; canvas[top:top+resized.shape[0], left:left+resized.shape[1]] = resized
         if self.config.onnx_person_detector is OnnxPersonDetector.RTMDET:
             tensor = ((canvas.astype(np.float32) - [103.53, 116.28, 123.675]) / [57.375, 57.12, 58.395]).transpose(2, 0, 1)[None].astype(np.float32); output = self.detector.run(None, {self.detector.get_inputs()[0].name: tensor})[0][0]
-            return [PersonCandidate(((float(x1)-left)/scale, (float(y1)-top)/scale, (float(x2)-left)/scale, (float(y2)-top)/scale), float(score)) for x1,y1,x2,y2,score in output if float(score) >= self.config.confidence_threshold]
+            candidates = [PersonCandidate(((float(x1)-left)/scale, (float(y1)-top)/scale, (float(x2)-left)/scale, (float(y2)-top)/scale), float(score)) for x1,y1,x2,y2,score in output if float(score) >= self.config.confidence_threshold]
+            return _non_maximum_suppression(candidates, self.config.iou_threshold)
         tensor = canvas[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0; output = self.detector.run(None, {self.detector.get_inputs()[0].name: tensor})[0][0]
         return [PersonCandidate(((float(x1)-left)/scale, (float(y1)-top)/scale, (float(x2)-left)/scale, (float(y2)-top)/scale), float(score)) for x1,y1,x2,y2,score,cls in output if int(cls) == 0 and float(score) >= self.config.confidence_threshold]
 

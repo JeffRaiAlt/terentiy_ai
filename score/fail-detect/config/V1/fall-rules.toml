@@ -1,0 +1,59 @@
+# Независимый снимок правил для fail-detect V1.
+# Не синхронизируется автоматически с server/config/fall-rules.toml: изменение
+# production-правил требует явного создания новой версии score-конфигурации.
+
+[scoring]
+minimum_candidate_score = 1.0
+minimum_confirmation_score = 1.0
+
+[state]
+candidate_timeout_seconds = 3.0
+
+[pose_quality.keypoint_span]
+minimum_initial_pixels = 8
+minimum_tracked_pixels = 4
+
+[pose_quality.body_axis]
+minimum_length_bbox_height_ratio = 0.15
+
+[aspect_ratio]
+enabled = true
+minimum_ratio = 1.20
+weight = 1.0
+
+[vertical_speed]
+enabled = true
+minimum_downward_body_axis_lengths_per_second = 1.00
+comparison_interval_seconds = 0.50
+comparison_tolerance_seconds = 0.15
+maximum_current_to_reference_scale_ratio = 2.0
+weight = 1.0
+
+[body_orientation]
+enabled = true
+window_seconds = 1.5
+minimum_terminal_angle_degrees = 55.0
+minimum_total_change_degrees = 25.0
+maximum_backward_delta_degrees = 8.0
+weight = 1.0
+
+[angular_velocity]
+enabled = true
+minimum_terminal_angle_degrees = 55.0
+measurement_window_seconds = 1.0
+minimum_angular_speed_degrees_per_second = 60.0
+weight = 1.0
+
+[confirmation]
+minimum_duration_seconds = 0.5
+maximum_missing_observation_seconds = 0.3
+minimum_hip_drop_body_heights = 0.20
+terminal_body_angle_weight = 1.0
+hip_below_baseline_weight = 1.0
+head_at_hip_weight = 1.0
+track_disappearance_weight = 1.0
+
+[confirmation.lower_body_at_upper_body_level]
+enabled = true
+maximum_below_upper_body_baseline_heights = 0.20
+weight = 1.0

@@ -6,6 +6,8 @@ import argparse
 import csv
 import hashlib
 import json
+import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -43,6 +45,7 @@ SCENARIO_VALUES: dict[str, tuple[str, ...]] = {
     ),
 }
 SCENARIO_MULTI_VALUE_FIELDS = frozenset({"pose", "distractors"})
+ENVIRONMENT_VALUE_PATTERN = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?}$")
 
 
 def parse_arguments() -> argparse.Namespace:
@@ -61,6 +64,25 @@ def resolve_path(config_path: Path, value: str) -> Path:
 def load_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as stream:
         return tomllib.load(stream)
+
+
+def expand_environment_values(value: Any) -> Any:
+    """Раскрыть в снимке конфигурации ${NAME} и ${NAME:-default}."""
+    if isinstance(value, dict):
+        return {key: expand_environment_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [expand_environment_values(item) for item in value]
+    if not isinstance(value, str):
+        return value
+    match = ENVIRONMENT_VALUE_PATTERN.fullmatch(value)
+    if match is None:
+        return value
+    name, default = match.groups()
+    if name in os.environ:
+        return os.environ[name]
+    if default is not None:
+        return default
+    raise ValueError(f"Отсутствует обязательная переменная окружения: {name}")
 
 
 def load_clip_ids(path: Path) -> list[str]:
@@ -114,7 +136,7 @@ def sha256(path: Path) -> str:
 
 
 def load_person_detector(server_config_path: Path) -> tuple[Any, dict[str, Any]]:
-    data = load_toml(server_config_path)
+    data = expand_environment_values(load_toml(server_config_path))
     ml = data.get("ml")
     person = ml.get("person") if isinstance(ml, dict) else None
     if not isinstance(person, dict):

@@ -1,8 +1,11 @@
 [evaluation]
 # Только этот режим допустим для baseline person-detect.
 frame_selection = "every_source_frame"
+# CSV-манифест роликов и их сценарных атрибутов, относительно этого файла.
 manifest = "../../data/manifest.csv"
+# Каталог исходных MP4, относительно этого файла.
 videos_directory = "../../data/videos"
+# Каталог покадровой разметки наличия человека, относительно этого файла.
 annotations_directory = "../../data/annotations/presence/V1"
 # Необязательная покадровая bbox-разметка CVAT. При отсутствии XML
 # сохраняется и считается только presence-метрика.
@@ -13,12 +16,14 @@ cvat_annotations_directory = "../../data/annotations/cvat/V1"
 iou_threshold = 0.4
 
 [output]
+# Каталог создаваемых run-артефактов: predictions, метрики, журнал и отчёт.
 runs_directory = "../../runs"
 
 [artifacts]
 # Сохранять каждый кадр, где person detector нашёл хотя бы один bbox.
 # На копии кадра рисуются bbox и confidence; файлы: runs/<run-id>/detections/.
 save_detection_frames = true
+# Качество JPEG диагностических кадров в диапазоне от 1 до 100.
 jpeg_quality = 90
 
 [validation]

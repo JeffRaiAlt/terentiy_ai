@@ -202,16 +202,29 @@ candidate/confirmation rules и `processing_time_ms`.
 Для интерактивной проверки сформируйте HTML-отчёт:
 
 ```powershell
-terentiy-server-diagnostic-report --config config/server.toml
+.\run-ml-diagnostic-report.bat
 ```
 
-Он создаст `server/var/ml-diagnostic-report.html`. В таблице одна строка на
-обработанный кадр: число pose-кандидатов, track/observation, сработавшие правила
-и время инференса. При `diagnostics.debug_images_enabled = true` последний
+Батник создаст `server/var/ml-diagnostic-report.html` и
+`server/var/ml-rule-features.csv`. В таблице одна строка на обработанный кадр:
+число pose-кандидатов, track, решение и время инференса. Столбец «Правила» содержит отдельную таблицу всех результатов
+`track × rule`: значение, единицу измерения, порог, margin, score, вес, passed,
+причину пропуска и параметры. При `diagnostics.debug_images_enabled = true` последний
 столбец содержит кликабельное аннотированное JPEG-превью из
 `diagnostics.debug_images_directory`; при значении по умолчанию `false` в нём
 будет прочерк. Исходные и аннотированные debug-кадры сохраняются только в этом
 явно включаемом диагностическом режиме.
+
+Для выгрузки признаков будущей ML-модели укажите CSV явно:
+
+```powershell
+terentiy-server-diagnostic-report --config config/server.toml --features-csv var/ml-rule-features.csv
+```
+
+CSV содержит одну строку на `track_reports[]`, fingerprint конфигурации и
+фиксированную версионированную схему для всех правил. Для каждого правила
+сохраняются `value`, `unit`, `threshold`, `margin`, `score`, `weight`, `passed`,
+`skip_reason` и параметры; отсутствующее измерение оставляет ячейки пустыми.
 
 ### Очистка тестовых событий падения
 

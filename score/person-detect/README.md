@@ -18,7 +18,8 @@
 
 ## Структура
 
-- `config/V*/server.toml` — неизменяемый снимок server ML-конфигурации.
+- `config/V*/server.toml` — неизменяемый снимок используемых evaluator-ом
+  настроек `[ml]` и `[ml.person]` из server-конфигурации.
 - `config/V*/score.toml` — сценарий evaluator: manifest, версия разметки и
   каталог результатов.
 - `config/V*/h*.txt` — тестовый набор: один `clip_id` на строку.

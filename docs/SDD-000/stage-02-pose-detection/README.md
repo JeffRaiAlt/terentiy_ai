@@ -58,7 +58,7 @@ MediaPipe остаётся доступной сравнительной реа�
 поддерживаемый набор не входят.
 
 Текущие параметры и назначение полей каждого сохранённого provider описаны в
-[`config/agent.example.toml`](../../../config/agent.example.toml).
+[`config/agent.example.toml`](../../../agent/config/agent.example.toml).
 
 План будущего эксперимента с pose-последовательностями, rule-based baseline и
 LSTM зафиксирован в [pose-lstm-experiment.md](pose-lstm-experiment.md).

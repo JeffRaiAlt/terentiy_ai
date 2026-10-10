@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from terentiy_server.ml.pose_rules.geometry import body_axis_length
-from terentiy_server.ml.rule_interfaces import PoseObservation, PoseRule, RuleContext
+from terentiy_server.ml.rule_interfaces import PoseObservation, PoseRule, RuleContext, RuleResult, measured_result
 
 
 def _hip_center(observation: PoseObservation, confidence_threshold: float) -> float | None:
@@ -22,8 +22,10 @@ class HipDownwardSpeedFallRule(PoseRule):
     comparison_interval_seconds: float
     comparison_tolerance_seconds: float
     maximum_current_to_reference_scale_ratio: float
+    stage: str = "candidate"
+    weight: float = 1.0
 
-    def evaluate(self, context: RuleContext) -> str | None:
+    def evaluate(self, context: RuleContext) -> RuleResult:
         """Сравнить текущую позу с позой примерно через один старый pose-интервал.
 
         До переноса pose выполнялась примерно раз в 0.5 s, и ``vertical_speed``
@@ -41,28 +43,29 @@ class HipDownwardSpeedFallRule(PoseRule):
         правило не голосует: это признак нестабильных keypoints.
         """
         if len(context.history) < 2:
-            return None
+            return self._skipped("insufficient_history")
         candidates = [
             ((context.current.captured_at - item.captured_at).total_seconds(), item)
             for item in context.history[:-1]
         ]
         candidates = [item for item in candidates if item[0] > 0]
         if not candidates:
-            return None
+            return self._skipped("no_reference_observation")
         elapsed, previous = min(candidates, key=lambda item: abs(item[0] - self.comparison_interval_seconds))
         if abs(elapsed - self.comparison_interval_seconds) > self.comparison_tolerance_seconds:
-            return None
+            return self._skipped("elapsed_out_of_tolerance")
         previous_hip = _hip_center(previous, context.keypoint_confidence_threshold)
         current_hip = _hip_center(context.current, context.keypoint_confidence_threshold)
         if previous_hip is None or current_hip is None:
-            return None
+            return self._skipped("no_hips")
         scale = self._reference_body_scale(previous, context.current, context)
         if scale is None:
-            return None
+            return self._skipped("invalid_body_scale")
         speed = (current_hip - previous_hip) / elapsed / scale
-        if speed < self.minimum_speed:
-            return None
-        return f"hip_downward_speed={speed:.2f}body_axis_lengths/s >= {self.minimum_speed:.2f}body_axis_lengths/s"
+        return measured_result(rule="hip_downward_speed", stage=self.stage, value=speed, unit="body_axis_lengths/s", threshold=self.minimum_speed, weight=self.weight, parameters={"comparison_interval_seconds": self.comparison_interval_seconds, "comparison_tolerance_seconds": self.comparison_tolerance_seconds})
+
+    def _skipped(self, reason: str) -> RuleResult:
+        return measured_result(rule="hip_downward_speed", stage=self.stage, value=None, unit="body_axis_lengths/s", threshold=self.minimum_speed, weight=self.weight, parameters={"comparison_interval_seconds": self.comparison_interval_seconds, "comparison_tolerance_seconds": self.comparison_tolerance_seconds}, skip_reason=reason)
 
     def _reference_body_scale(
         self, previous: PoseObservation, current: PoseObservation, context: RuleContext,

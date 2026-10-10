@@ -12,7 +12,7 @@
 | Principal | Как выдаётся token | Доступ |
 |---|---|---|
 | Mobile | Активация устройства или вход по PIN. | Агенты и изображения только своего household. |
-| Agent | Активация агента по коду установки. | Только свой status и latest image. |
+| Agent | Активация агента по коду установки. | Только свой status, кадры, команды и клипы. |
 
 ## Маршруты
 
@@ -24,8 +24,12 @@
 | `POST /api/v1/agents/activate` | Активировать агента по коду установки. |
 | `GET /api/v1/agents` | Получить агентов household и последние статусы. |
 | `PUT /api/v1/agents/{agent_id}/status` | Сохранить heartbeat собственного агента. |
-| `PUT /api/v1/agents/{agent_id}/latest-image` | Сохранить пару JPEG собственного агента. |
-| `GET /api/v1/agents/{agent_id}/latest-image` | Получить пару JPEG агента своего household. |
+| `POST /api/v1/agents/{agent_id}/frames` | Принять JPEG и поставить ML-задачу в очередь. |
+| `GET /api/v1/agents/{agent_id}/commands` | Получить команду выгрузки клипа после подтверждённого падения. |
+| `POST /api/v1/agents/{agent_id}/clips` | Загрузить MP4 по команде. |
+| `POST /api/v1/agents/{agent_id}/commands/{command_id}/ack` | Подтвердить выполнение команды. |
+| `GET /api/v1/events` | Получить подтверждённые события падения своего household. |
+| `GET /api/v1/media/{media_id}` | Скачать авторизованный MP4-клип события. |
 
 ## Status payload
 

@@ -1,86 +1,20 @@
-# Copy to config/server.toml. It is local deployment configuration and is ignored by Git.
-# Values with ${...} come from the process environment or Docker Compose .env file.
-
-[logging]
-level = "INFO"
-console = true
-server_file_path = "../var/logs/server.log"
-worker_file_path = "../var/logs/worker.log"
-max_bytes = 10485760
-backup_count = 5
-
-[diagnostics]
-debug_images_enabled = true
-debug_images_directory = "../var/ml-debug-images"
-
-[server]
-host = "0.0.0.0"
-port = 8080
-max_frame_size_mb = 8
-max_clip_size_mb = 128
-agent_offline_after_seconds = 30
-
-[database]
-# Docker Compose uses hostname db; a host-local run normally uses localhost instead.
-url = "${TERENTIY_DATABASE_URL}"
-pool_size = 5
-max_overflow = 10
-
-[storage]
-# In Docker this is the persistent media volume mounted at /var/terentiy-media.
-root_directory = "${TERENTIY_MEDIA_ROOT:-/var/terentiy-media}"
-
-[security]
-# Generate a long random value once per deployment; changing it invalidates all tokens.
-token_pepper = "${TERENTIY_TOKEN_PEPPER}"
-
-[installation_codes]
-# This separate local file contains installation codes and is never committed.
-path = "installation-codes.toml"
-
-[worker]
-poll_interval_seconds = 1
-max_attempts = 3
-stale_job_after_seconds = 300
+# Неизменяемый снимок только тех server-настроек, которые использует
+# person-detect evaluator. Значения [ml.person] синхронизированы с
+# server/config/server.toml; путь к весам рассчитан относительно этого файла.
 
 [ml]
-# ML is mandatory for the worker. Docker Compose supplies this from .env;
-# use "cuda" only with compose.gpu.yaml.
+# Устройство inference. Значение берётся из окружения production-сервера;
+# RTMDet в текущей реализации выполняется через ONNX Runtime на CPU.
 device = "${TERENTIY_ML_DEVICE:-cpu}"
-rules_path = "fall-rules.toml"
-tracking_history_seconds = 15
-tracking_iou_threshold = 0.25
-fall_cooldown_seconds = 3
 
 [ml.person]
-#provider = "ultralytics"
-#weights = "../models/yolo26m.pt"
+# Провайдер детектора людей: ultralytics или rtmdet.
 provider = "rtmdet"
-#weights = "../models/rtmdet-m-person.onnx"
+# Путь к тем же весам, что использует production server.
 weights = "../../../../server/models/rtmdet-m-person.onnx"
-
-
-confidence_threshold = 0.4
+# Минимальная уверенность bbox человека.
+confidence_threshold = 0.25
+# IoU-порог подавления дублирующих bbox (NMS) у детектора.
 iou_threshold = 0.45
+# Размер входа модели в пикселях.
 image_size = 640
-
-[ml.pose]
-provider = "ultralytics"
-weights = "../models/yolo26l-pose.pt"
-confidence_threshold = 0.20
-keypoint_confidence_threshold = 0.25
-minimum_keypoint_span_pixels = 8
-iou_threshold = 0.45
-image_size = 640
-mediapipe_num_poses = 1
-mediapipe_min_pose_detection_confidence = 0.5
-mediapipe_min_pose_presence_confidence = 0.5
-mediapipe_min_tracking_confidence = 0.5
-onnx_detector_weights = "../models/yolo26m.onnx"
-onnx_person_detector = "yolo"
-# Pose запускается на bbox человека с запасом; при пустой позе crop повторяется повёрнутым на 90°.
-top_down_crop_margin_ratio = 0.20
-
-[clips]
-before_seconds = 15
-after_seconds = 15

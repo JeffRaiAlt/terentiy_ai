@@ -14,8 +14,10 @@ API-процесс сюда не входит и модели не загруж�
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Any
@@ -26,12 +28,43 @@ from terentiy_server.diagnostics.images import MlDebugImageWriter
 from terentiy_server.diagnostics.sink import MlDiagnosticSink, NullMlDiagnosticSink
 from terentiy_server.domain.types import FallDecisionStatus
 from terentiy_server.ml.fall_rules import AngularVelocityFallRule, FallRuleConfig, HipDownwardSpeedFallRule
-from terentiy_server.ml.pose_rules import AspectRatioPositionRule, BodyOrientationPositionRule, filter_keypoint_confidence, has_minimum_keypoint_span
+from terentiy_server.ml.frame_report import FrameReport, FrameRuleEvaluator, TrackFrameReport
+from terentiy_server.ml.pose_rules import (AspectRatioPositionRule, BodyOrientationPositionRule, HeadAtHipRule,
+                                           HipBelowBaselineRule, MinimumKeypointConfidenceRule,
+                                           LowerBodyAtUpperBodyLevelRule, MinimumKeypointSpanRule, LyingPositionRule, TerminalBodyAngleRule,
+                                           filter_keypoint_confidence, has_minimum_keypoint_span)
 from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
-from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleContext
+from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleResult
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _configuration_snapshot(config: MlConfig, rules: FallRuleConfig) -> dict[str, object]:
+    """Собрать все настройки, влияющие на признаки и решение о падении."""
+    return {
+        "rules": asdict(rules),
+        "pose": {
+            "confidence_threshold": config.pose.confidence_threshold,
+            "keypoint_confidence_threshold": config.pose.keypoint_confidence_threshold,
+        },
+        "tracking": {
+            "history_seconds": config.tracking_history_seconds,
+            "iou_threshold": config.tracking_iou_threshold,
+        },
+        "disappearance": {
+            "max_consecutive_pose_misses": config.tracking_max_consecutive_pose_misses,
+        },
+        "decision": {
+            "fall_cooldown_seconds": config.fall_cooldown_seconds,
+        },
+    }
+
+
+def _configuration_fingerprint(snapshot: dict[str, object]) -> str:
+    """Вернуть стабильный короткий SHA-256 снимка конфигурации."""
+    serialized = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode()).hexdigest()[:16]
 
 
 @dataclass
@@ -69,8 +102,23 @@ class ServerFrameAnalyzer:
         self.diagnostics = diagnostics or NullMlDiagnosticSink()
         self.debug_images = debug_images
         self.rules = FallRuleConfig.from_file(config.rules_path)
+        self._rule_config = _configuration_snapshot(config, self.rules)
+        self._rule_config_fingerprint = _configuration_fingerprint(self._rule_config)
         self._candidate_rules = self._create_candidate_rules()
         self._confirmation_rules = self._create_confirmation_rules()
+        self._quality_rules = (
+            MinimumKeypointConfidenceRule(config.pose.keypoint_confidence_threshold),
+            MinimumKeypointSpanRule(
+                self.rules.keypoint_span_initial_pixels,
+                self.rules.keypoint_span_tracked_pixels,
+            ),
+        )
+        self._rule_evaluator = FrameRuleEvaluator(
+            self._candidate_rules, self._confirmation_rules,
+            config.pose.keypoint_confidence_threshold,
+            self.rules.body_axis_minimum_length_ratio,
+            self._quality_rules,
+        )
         self._person_model = create_person_detector(config.person, config.device)
         self._pose_model = create_pose_detector(config.pose, config.device)
         self._next_track_id = 1
@@ -78,40 +126,68 @@ class ServerFrameAnalyzer:
         # Cooldown относится к одному наблюдаемому человеку, а не ко всей
         # камере: разные люди могут упасть одновременно или последовательно.
         self._last_fall_at: dict[tuple[str, int], datetime] = {}
+        self._pending_candidates: dict[tuple[str, int], datetime] = {}
+        self._candidate_baselines: dict[tuple[str, int], PoseObservation] = {}
+        self._counterfactual_baselines: dict[tuple[str, int], PoseObservation] = {}
+        self._confirmation_started_at: dict[tuple[str, int], datetime] = {}
+        self._confirmation_last_observed_at: dict[tuple[str, int], datetime] = {}
+        self._confirmation_continuity_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._disappeared_candidates: dict[str, list[int]] = defaultdict(list)
         # В virtual replay шкала rules может начаться заново после рестарта
         # агента. Это отдельное состояние от времени реального события.
         self._last_rule_time_by_agent: dict[str, datetime] = {}
+        # Каждый virtual MP4 — самостоятельный диагностический фрагмент. Его
+        # нельзя связывать track/cooldown с предыдущим файлом той же камеры.
+        self._last_source_video_by_agent: dict[str, str] = {}
 
     def _create_candidate_rules(self) -> tuple[PoseRule, ...]:
         """Собрать включённые правила положения из декларативной конфигурации."""
         rules: list[PoseRule] = []
-        if self.rules.aspect_enabled:
-            rules.append(AspectRatioPositionRule(self.rules.aspect_minimum_ratio))
         if self.rules.orientation_enabled:
             rules.append(BodyOrientationPositionRule(
                 self.rules.orientation_window_seconds,
                 self.rules.orientation_terminal_angle,
                 self.rules.orientation_total_change,
                 self.rules.orientation_maximum_backward,
+                weight=self.rules.orientation_weight,
+            ))
+        if self.rules.vertical_enabled:
+            rules.append(HipDownwardSpeedFallRule(
+                self.rules.vertical_minimum_speed, self.rules.vertical_comparison_interval_seconds,
+                self.rules.vertical_comparison_tolerance_seconds, self.rules.vertical_maximum_current_to_reference_scale_ratio,
+                weight=self.rules.vertical_weight,
+            ))
+        if self.rules.angular_enabled:
+            rules.append(AngularVelocityFallRule(
+                self.rules.angular_terminal_angle, self.rules.angular_measurement_window_seconds,
+                self.rules.angular_minimum_speed, weight=self.rules.angular_weight,
             ))
         return tuple(rules)
 
     def _create_confirmation_rules(self) -> tuple[PoseRule, ...]:
         """Собрать включённые динамические правила падения."""
         rules: list[PoseRule] = []
-        if self.rules.vertical_enabled:
-            rules.append(HipDownwardSpeedFallRule(
-                self.rules.vertical_minimum_speed,
-                self.rules.vertical_comparison_interval_seconds,
-                self.rules.vertical_comparison_tolerance_seconds,
-                self.rules.vertical_maximum_current_to_reference_scale_ratio,
-            ))
-        if self.rules.angular_enabled:
-            rules.append(AngularVelocityFallRule(
-                self.rules.angular_terminal_angle,
-                self.rules.angular_measurement_window_seconds,
-                self.rules.angular_minimum_speed,
-            ))
+        if self.rules.aspect_enabled:
+            rules.append(AspectRatioPositionRule(self.rules.aspect_minimum_ratio, weight=self.rules.aspect_weight))
+        rules.extend((
+            TerminalBodyAngleRule(self.rules.orientation_terminal_angle, self.rules.terminal_body_angle_weight),
+            HipBelowBaselineRule(self.rules.confirmation_hip_drop_body_heights, self.rules.hip_below_baseline_weight),
+            HeadAtHipRule(self.rules.head_at_hip_weight),
+            *(() if not self.rules.lower_body_enabled else (
+                LowerBodyAtUpperBodyLevelRule(
+                    self.rules.lower_body_maximum_below_upper_body_baseline_heights,
+                    self.rules.lower_body_weight,
+                ),
+            )),
+            LyingPositionRule(
+                self.rules.aspect_minimum_ratio,
+                self.rules.orientation_terminal_angle,
+                self.rules.confirmation_hip_drop_body_heights,
+                self.rules.aspect_enabled,
+                self.rules.lower_body_enabled,
+                self.rules.lower_body_maximum_below_upper_body_baseline_heights,
+            ),
+        ))
         return tuple(rules)
 
     def analyze(self, item: MlWorkItem, jpeg: bytes) -> tuple[dict[str, Any], bool]:
@@ -130,17 +206,19 @@ class ServerFrameAnalyzer:
         # а pose даёт keypoints, по которым считаются правила падения.
         person_candidates = self._person_model.detect(image)
         people = self._people_json(person_candidates)
-        # Сбросить историю до применения hysteresis: кадр из перезапущенного
-        # virtual replay не должен получить пониженный порог старой сессии.
+        # Сбросить историю до применения hysteresis: независимый virtual MP4
+        # или перезапущенный virtual replay не должен получить track/cooldown
+        # от предыдущего фрагмента.
+        self._reset_changed_virtual_source(item)
         self._reset_rewound_agent_timeline(item.agent_id, self._rule_time(item))
         poses, pose_diagnostics = self._detect_poses(image, person_candidates, item.agent_id)
         # Привязка pose к прошлому bbox создаёт устойчивый track_id, затем rules
         # получают историю только этого человека, а не всех людей в кадре.
-        observations = self._build_observations(item, poses)
+        observations = self._build_observations(item, poses, person_candidates)
         # Cooldown — продуктовая защита от дубликатов событий. Он должен идти
         # по реальному времени захвата кадра, а не по времени внутри MP4,
         # которое используется только для физических скоростей pose-правил.
-        fall = self._detect_fall(item.agent_id, item.captured_at, observations)
+        fall = self._detect_fall(item.agent_id, item.captured_at, observations, self._rule_time(item))
         # Это публичный сохранённый контракт captured_frames.analysis_json.
         # Округление уменьшает размер JSON, не меняя точности, нужной правилам:
         # правила уже вычислены по исходным float до этой сериализации.
@@ -155,6 +233,7 @@ class ServerFrameAnalyzer:
             "people": people,
             "poses": [self._observation_json(observation) for observation in observations],
             "pose_diagnostics": pose_diagnostics,
+            "rule_configuration": {"fingerprint": self._rule_config_fingerprint, "values": self._rule_config},
             "fall": fall,
             "processing_time_ms": round((perf_counter() - started) * 1000, 3),
         }
@@ -297,7 +376,9 @@ class ServerFrameAnalyzer:
         return min(xs), min(ys), max(xs), max(ys)
 
     def _build_observations(
-        self, item: MlWorkItem, poses: list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]]
+        self, item: MlWorkItem,
+        poses: list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]],
+        people: list[PersonCandidate] | None = None,
     ) -> list[PoseObservation]:
         """Связать pose текущего JPEG с track-ами данного агента.
 
@@ -310,6 +391,14 @@ class ServerFrameAnalyzer:
         rule_at = self._rule_time(item)
         self._reset_rewound_agent_timeline(item.agent_id, rule_at)
         tracks = self._tracks[item.agent_id]
+        # Pose строится внутри person bbox и сохраняет этот bbox без изменения.
+        # Оставляем только людей, для которых pose в текущем кадре не получена:
+        # такой bbox удерживает track, но не создаёт новую pose-observation.
+        pose_boxes = {bbox for bbox, _ in poses}
+        people_without_pose = [
+            person.bbox_xyxy for person in (people or [])
+            if person.bbox_xyxy not in pose_boxes
+        ]
         unmatched = set(range(len(poses)))
         assignments: dict[int, int] = {}
         # Сначала рассматриваем наиболее похожие bbox, чтобы один хороший матч
@@ -331,8 +420,41 @@ class ServerFrameAnalyzer:
             unmatched.remove(index)
         for track_id, track in list(tracks.items()):
             if track_id not in used_tracks:
+                visible_bbox = next((
+                    bbox for bbox in people_without_pose
+                    if self._iou(track.bbox_xyxy, bbox) >= self.config.tracking_iou_threshold
+                ), None)
+                if visible_bbox is not None:
+                    track.bbox_xyxy = visible_bbox
+                    track.missed = 0
+                    continue
                 track.missed += 1
                 if track.missed > self.config.tracking_max_consecutive_pose_misses:
+                    pending = getattr(self, "_pending_candidates", {})
+                    candidate_key = (item.agent_id, track_id)
+                    expires_at = pending.get(candidate_key)
+                    # Исчезновение подтверждает падение только при пустом кадре.
+                    # Иначе это может быть потеря/смена track_id той же видимой
+                    # персоны (либо уход одного человека при наличии другого),
+                    # но не доказательство лежания на полу.
+                    if expires_at is not None and rule_at <= expires_at and not people:
+                        if not hasattr(self, "_disappeared_candidates"):
+                            self._disappeared_candidates = defaultdict(list)
+                        self._disappeared_candidates[item.agent_id].append(track_id)
+                    pending.pop(candidate_key, None)
+                    getattr(self, "_candidate_baselines", {}).pop(candidate_key, None)
+                    getattr(self, "_counterfactual_baselines", {}).pop(candidate_key, None)
+                    confirmation_started_at = getattr(self, "_confirmation_started_at", {}).pop(candidate_key, None)
+                    last_confirmation_at = getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
+                    if confirmation_started_at is not None and not (expires_at is not None and rule_at <= expires_at and not people):
+                        if not hasattr(self, "_confirmation_continuity_events"):
+                            self._confirmation_continuity_events = defaultdict(list)
+                        last_observed_at = last_confirmation_at or (track.observations[-1].captured_at if track.observations else rule_at)
+                        self._confirmation_continuity_events[item.agent_id].append({
+                            "track_id": track_id,
+                            "reason": "track_lost",
+                            "missing_gap_seconds": max(0.0, (rule_at - last_observed_at).total_seconds()),
+                        })
                     del tracks[track_id]
         observations: list[PoseObservation] = []
         # History ограничена временем, а не числом кадров: частота камеры может
@@ -368,10 +490,63 @@ class ServerFrameAnalyzer:
                 "agent_id=%s | previous=%s | current=%s",
                 agent_id, utc_iso(previous), utc_iso(rule_at),
             )
-            self._tracks[agent_id].clear()
-            for key in [key for key in self._last_fall_at if key[0] == agent_id]:
-                del self._last_fall_at[key]
+            self._reset_agent_tracking_state(agent_id)
         self._last_rule_time_by_agent[agent_id] = rule_at
+
+    def _reset_changed_virtual_source(self, item: MlWorkItem) -> None:
+        """Сбросить состояние при переходе на другой virtual MP4.
+
+        ``source_video_name`` передаёт только virtual camera. Обычный RTSP
+        поток не содержит этого поля, поэтому его непрерывный tracking не
+        меняется. Смена имени означает независимый диагностический фрагмент:
+        перенос cooldown мог бы скрыть первое падение в новом файле.
+        """
+        source_name = item.source_video_name
+        if not source_name:
+            return
+        previous = getattr(self, "_last_source_video_by_agent", {}).get(item.agent_id)
+        if previous is not None and previous != source_name:
+            LOGGER.info(
+                "Virtual source changed; resetting agent tracking state | agent_id=%s | previous=%s | current=%s",
+                item.agent_id, previous, source_name,
+            )
+            self._reset_agent_tracking_state(item.agent_id)
+        self._last_source_video_by_agent[item.agent_id] = source_name
+
+    def _reset_agent_tracking_state(self, agent_id: str) -> None:
+        """Удалить состояние track, кандидатов и cooldown одного агента."""
+        self._tracks[agent_id].clear()
+        for key in [key for key in self._last_fall_at if key[0] == agent_id]:
+            del self._last_fall_at[key]
+        if hasattr(self, "_pending_candidates"):
+            self._pending_candidates = {
+                key: expires_at for key, expires_at in self._pending_candidates.items()
+                if key[0] != agent_id
+            }
+        if hasattr(self, "_candidate_baselines"):
+            self._candidate_baselines = {
+                key: baseline for key, baseline in self._candidate_baselines.items()
+                if key[0] != agent_id
+            }
+        if hasattr(self, "_counterfactual_baselines"):
+            self._counterfactual_baselines = {
+                key: baseline for key, baseline in self._counterfactual_baselines.items()
+                if key[0] != agent_id
+            }
+        if hasattr(self, "_confirmation_started_at"):
+            self._confirmation_started_at = {
+                key: started_at for key, started_at in self._confirmation_started_at.items()
+                if key[0] != agent_id
+            }
+        if hasattr(self, "_confirmation_last_observed_at"):
+            self._confirmation_last_observed_at = {
+                key: observed_at for key, observed_at in self._confirmation_last_observed_at.items()
+                if key[0] != agent_id
+            }
+        if hasattr(self, "_confirmation_continuity_events"):
+            self._confirmation_continuity_events.pop(agent_id, None)
+        if hasattr(self, "_disappeared_candidates"):
+            self._disappeared_candidates.pop(agent_id, None)
 
     @staticmethod
     def _rule_time(item: MlWorkItem) -> datetime:
@@ -401,95 +576,254 @@ class ServerFrameAnalyzer:
 
     def _detect_fall(
         self, agent_id: str, event_at: datetime, observations: list[PoseObservation],
+        rule_at: datetime | None = None,
     ) -> dict[str, Any]:
         """Применить двухступенчатые правила к новым observations кадра.
 
-        Возвращается первое подтверждённое/подозрительное наблюдение: один кадр
-        порождает не более одного ``FallEvent`` и одной команды записи клипа.
-        Последовательность: candidate votes -> confirmation votes -> cooldown ->
-        окончательное событие. ``cooldown`` подавляет повторный event, но остаётся
-        в диагностике, чтобы было видно, почему событие не создано.
-
-        TODO(multi-person-fall): сейчас метод возвращает первый candidate или
-        confirmed observation в порядке pose-кандидатов. При нескольких людях
-        оставшиеся observations данного кадра не голосуют. Нужен независимый
-        результат для каждого track_id и явная политика выбора/создания событий.
+        Сначала вычисляются и сохраняются результаты всех track-ов кадра. Затем
+        выбирается одно итоговое решение для ``FallEvent`` и команды клипа:
+        confirmed имеет приоритет над cooldown, cooldown — над candidate.
+        Остальные track-решения остаются в ``track_reports`` и не теряются.
         """
+        rule_at = rule_at or event_at
+        track_reports: list[TrackFrameReport] = []
+        decisions: list[tuple[int, dict[str, Any], tuple[str, int] | None]] = []
+        observed_track_ids = {observation.track_id for observation in observations}
+        for event in getattr(self, "_confirmation_continuity_events", {}).pop(agent_id, []):
+            track_reports.append(TrackFrameReport(
+                int(event["track_id"]), 0.0, 0.0, (), status=FallDecisionStatus.NOT_CANDIDATE,
+                confirmation_reset_reason=str(event["reason"]),
+                confirmation_missing_gap_seconds=float(event["missing_gap_seconds"]),
+                confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
+            ))
+        for key in list(getattr(self, "_confirmation_started_at", {})):
+            if key[0] == agent_id and key[1] not in observed_track_ids:
+                last_observed_at = getattr(self, "_confirmation_last_observed_at", {}).get(key, rule_at)
+                missing_gap = max(0.0, (rule_at - last_observed_at).total_seconds())
+                started_at = self._confirmation_started_at[key]
+                if missing_gap > self.rules.confirmation_max_missing_observation_seconds:
+                    self._confirmation_started_at.pop(key, None)
+                    getattr(self, "_confirmation_last_observed_at", {}).pop(key, None)
+                    track_reports.append(TrackFrameReport(
+                        key[1], 0.0, 0.0, (), status=FallDecisionStatus.CANDIDATE,
+                        candidate_active=True,
+                        confirmation_reset_reason="missing_observation_timeout",
+                        confirmation_missing_gap_seconds=missing_gap,
+                        confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
+                    ))
+                else:
+                    track_reports.append(TrackFrameReport(
+                        key[1], 0.0, 0.0, (), status=FallDecisionStatus.CANDIDATE,
+                        candidate_active=True, confirmation_started_at=started_at,
+                        confirmation_duration_seconds=max(0.0, (rule_at - started_at).total_seconds()),
+                        confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
+                        confirmation_wait_reason="missing_observation",
+                        confirmation_missing_gap_seconds=missing_gap,
+                    ))
+
+        for track_id in getattr(self, "_disappeared_candidates", {}).pop(agent_id, []):
+            disappearance_score = self.rules.track_disappearance_weight
+            result = RuleResult("track_disappearance", "confirmation", 1.0, "boolean", 1.0,
+                                True, 0.0, 1.0, disappearance_score, None,
+                                {"max_consecutive_pose_misses": self.config.tracking_max_consecutive_pose_misses})
+            cooldown_key = (agent_id, track_id)
+            last_fall_at = self._last_fall_at.get(cooldown_key)
+            elapsed = event_at - last_fall_at if last_fall_at else None
+            in_cooldown = (
+                elapsed is not None
+                and timedelta() <= elapsed < timedelta(seconds=self.config.fall_cooldown_seconds)
+            )
+            status = FallDecisionStatus.COOLDOWN if in_cooldown else FallDecisionStatus.FALL_CONFIRMED
+            track_report = TrackFrameReport(
+                track_id, self.rules.minimum_candidate_score, disappearance_score, (result,), status=status,
+                candidate_active=True,
+                minimum_candidate_score=self.rules.minimum_candidate_score,
+                minimum_confirmation_score=self.rules.minimum_confirmation_score,
+                confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
+            )
+            track_reports.append(track_report)
+            decisions.append((
+                2 if in_cooldown else 3,
+                {
+                    "detected": not in_cooldown,
+                    "status": status,
+                    "track_id": track_id,
+                    "candidate_score": self.rules.minimum_candidate_score,
+                    "candidate_score_required": self.rules.minimum_candidate_score,
+                    "confirmation_score": disappearance_score,
+                    "confirmation_score_required": self.rules.minimum_confirmation_score,
+                    "confirmation_duration_seconds": 0.0,
+                    "confirmation_duration_required_seconds": self.rules.confirmation_minimum_duration_seconds,
+                    "rule_results": [result.to_dict() for result in track_report.rule_results],
+                },
+                None if in_cooldown else cooldown_key,
+            ))
+
         for observation in observations:
             track = self._tracks[agent_id][observation.track_id]
             history = tuple(track.observations)
-            candidate_matches = self._candidate_matches(observation, history)
-            # Кандидат без минимального числа голосов не пишется как отдельный
-            # статус: итог для всего кадра будет not_candidate.
-            if len(candidate_matches) < self.rules.minimum_candidate_votes:
+            candidate_key = (agent_id, observation.track_id)
+            pending_until = self._pending_candidates.get(candidate_key)
+            candidate_was_pending = pending_until is not None and observation.captured_at <= pending_until
+            if pending_until is not None and not candidate_was_pending:
+                self._pending_candidates.pop(candidate_key, None)
+                self._candidate_baselines.pop(candidate_key, None)
+                self._confirmation_started_at.pop(candidate_key, None)
+                getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
+                pending_until = None
+            prospective_baseline = next(
+                (item for item in reversed(history) if item.captured_at < observation.captured_at),
+                None,
+            )
+            if not hasattr(self, "_counterfactual_baselines"):
+                self._counterfactual_baselines = {}
+            counterfactual_baseline = self._counterfactual_baselines.setdefault(candidate_key, observation)
+            evaluated = self._rule_evaluator.evaluate_candidate(observation, history)
+            candidate_score = evaluated.candidate_score
+            candidate_started_now = candidate_score >= self.rules.minimum_candidate_score
+            if candidate_started_now:
+                pending_until = observation.captured_at + timedelta(seconds=self.rules.candidate_timeout_seconds)
+                self._pending_candidates[candidate_key] = pending_until
+                if prospective_baseline is not None:
+                    self._candidate_baselines.setdefault(candidate_key, prospective_baseline)
+            candidate_active = candidate_started_now or candidate_was_pending
+            baseline = self._candidate_baselines.get(candidate_key) if candidate_active else None
+            confirmation_results = self._rule_evaluator.evaluate_confirmation(
+                observation, history, baseline,
+            )
+            # Shadow-mode: тот же набор confirmation-признаков с baseline,
+            # который фиксируется для track до динамики. Это не участвует в
+            # state machine и показывает риск веток на кадрах без candidate.
+            counterfactual_results = tuple(
+                replace(result, rule=f"counterfactual_{result.rule}")
+                for result in self._rule_evaluator.evaluate_confirmation(
+                    observation, history, counterfactual_baseline,
+                )
+            )
+            evaluated = self._rule_evaluator.complete(evaluated, confirmation_results)
+            confirmation_score = evaluated.confirmation_score
+            confirmation_started_at = self._confirmation_started_at.get(candidate_key)
+            confirmation_duration = 0.0
+            lying_position_result = next(
+                (result for result in confirmation_results if result.rule == "lying_position"), None,
+            )
+            # Быстрое движение и горизонтальная ось бывают при наклоне стоящего
+            # человека. Поэтому confirmation требует явного признака лежачей
+            # позы: горизонтального bbox либо горизонтальной оси с опущенным тазом.
+            lying_position_passed = (
+                lying_position_result is None or lying_position_result.passed
+            )
+            confirmation_score_passed = (
+                candidate_active
+                and lying_position_passed
+                and confirmation_score >= self.rules.minimum_confirmation_score
+            )
+            if confirmation_score_passed:
+                if confirmation_started_at is None:
+                    confirmation_started_at = observation.captured_at
+                    self._confirmation_started_at[candidate_key] = confirmation_started_at
+                if not hasattr(self, "_confirmation_last_observed_at"):
+                    self._confirmation_last_observed_at = {}
+                self._confirmation_last_observed_at[candidate_key] = observation.captured_at
+                confirmation_duration = max(
+                    0.0,
+                    (observation.captured_at - confirmation_started_at).total_seconds(),
+                )
+            else:
+                self._confirmation_started_at.pop(candidate_key, None)
+                getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
+                confirmation_started_at = None
+            confirmation_reset_reason = None
+            if candidate_active and not confirmation_score_passed:
+                confirmation_reset_reason = (
+                    "lying_failed" if not lying_position_passed else "confirmation_score_below_threshold"
+                )
+            track_report = replace(
+                evaluated,
+                candidate_started_now=candidate_started_now,
+                candidate_was_pending=candidate_was_pending,
+                candidate_active=candidate_active,
+                candidate_expires_at=pending_until,
+                minimum_candidate_score=self.rules.minimum_candidate_score,
+                minimum_confirmation_score=self.rules.minimum_confirmation_score,
+                confirmation_started_at=confirmation_started_at,
+                confirmation_duration_seconds=confirmation_duration,
+                confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
+                confirmation_reset_reason=confirmation_reset_reason,
+                counterfactual_rule_results=counterfactual_results,
+            )
+
+            if not candidate_started_now and not candidate_was_pending:
+                self._confirmation_started_at.pop(candidate_key, None)
+                getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
+                track_reports.append(track_report)
                 continue
-            confirmation_matches = self._confirmation_matches(observation, history)
-            if len(confirmation_matches) < self.rules.minimum_confirmation_votes:
-                return {
-                    "detected": False,
-                    "status": FallDecisionStatus.CANDIDATE,
+
+            # Динамическое движение обычно заканчивается раньше, чем становится
+            # ясно, что человек остался лежать. Поэтому однажды открытый candidate
+            # продолжает ждать confirmation на следующих кадрах этого track-а.
+            confirmation_held = (
+                confirmation_score_passed
+                and confirmation_duration >= self.rules.confirmation_minimum_duration_seconds
+            )
+            if not confirmation_held:
+                status = FallDecisionStatus.CANDIDATE
+                priority = 1
+                event_key = None
+                detected = False
+            else:
+                last_fall_at = self._last_fall_at.get(candidate_key)
+                elapsed = event_at - last_fall_at if last_fall_at else None
+                in_cooldown = (
+                    elapsed is not None
+                    and timedelta() <= elapsed < timedelta(seconds=self.config.fall_cooldown_seconds)
+                )
+                status = FallDecisionStatus.COOLDOWN if in_cooldown else FallDecisionStatus.FALL_CONFIRMED
+                priority = 2 if in_cooldown else 3
+                event_key = None if in_cooldown else candidate_key
+                detected = not in_cooldown
+
+            track_report = replace(track_report, status=status)
+            track_reports.append(track_report)
+            decisions.append((
+                priority,
+                {
+                    "detected": detected,
+                    "status": status,
                     "track_id": observation.track_id,
-                    "candidate_rules": candidate_matches,
-                    "confirmation_rules": confirmation_matches,
-                    "candidate_votes": len(candidate_matches),
-                    "candidate_votes_required": self.rules.minimum_candidate_votes,
-                    "confirmation_votes": len(confirmation_matches),
-                    "confirmation_votes_required": self.rules.minimum_confirmation_votes,
-                }
-            cooldown_key = (agent_id, observation.track_id)
-            last_fall_at = self._last_fall_at.get(cooldown_key)
-            elapsed = event_at - last_fall_at if last_fall_at else None
-            if (
-                elapsed is not None
-                and timedelta() <= elapsed < timedelta(seconds=self.config.fall_cooldown_seconds)
-            ):
-                return {
-                    "detected": False,
-                    "status": FallDecisionStatus.COOLDOWN,
-                    "track_id": observation.track_id,
-                    "candidate_rules": candidate_matches,
-                    "confirmation_rules": confirmation_matches,
-                    "candidate_votes": len(candidate_matches),
-                    "candidate_votes_required": self.rules.minimum_candidate_votes,
-                    "confirmation_votes": len(confirmation_matches),
-                    "confirmation_votes_required": self.rules.minimum_confirmation_votes,
-                }
-            self._last_fall_at[cooldown_key] = event_at
-            return {
-                "detected": True,
-                "status": FallDecisionStatus.FALL_CONFIRMED,
-                "track_id": observation.track_id,
-                "candidate_rules": candidate_matches,
-                "confirmation_rules": confirmation_matches,
-                "candidate_votes": len(candidate_matches),
-                "candidate_votes_required": self.rules.minimum_candidate_votes,
-                "confirmation_votes": len(confirmation_matches),
-                "confirmation_votes_required": self.rules.minimum_confirmation_votes,
-            }
+                    "rule_results": [result.to_dict() for result in track_report.rule_results],
+                    "candidate_score": candidate_score,
+                    "candidate_score_required": self.rules.minimum_candidate_score,
+                    "confirmation_score": confirmation_score,
+                    "confirmation_score_required": self.rules.minimum_confirmation_score,
+                    "confirmation_duration_seconds": confirmation_duration,
+                    "confirmation_duration_required_seconds": self.rules.confirmation_minimum_duration_seconds,
+                },
+                event_key,
+            ))
+
+        if decisions:
+            _, selected, event_key = max(decisions, key=lambda item: item[0])
+            selected["track_reports"] = FrameReport(tuple(track_reports)).to_list()
+            if event_key is not None:
+                self._last_fall_at[event_key] = event_at
+                self._pending_candidates.pop(event_key, None)
+                self._candidate_baselines.pop(event_key, None)
+                self._confirmation_started_at.pop(event_key, None)
+                getattr(self, "_confirmation_last_observed_at", {}).pop(event_key, None)
+            return selected
+
         return {
             "detected": False,
             "status": FallDecisionStatus.NOT_CANDIDATE,
-            "candidate_votes": 0,
-            "candidate_votes_required": self.rules.minimum_candidate_votes,
-            "confirmation_votes": 0,
-            "confirmation_votes_required": self.rules.minimum_confirmation_votes,
+            "track_reports": FrameReport(tuple(track_reports)).to_list(),
+            "candidate_score": 0.0,
+            "candidate_score_required": self.rules.minimum_candidate_score,
+            "confirmation_score": 0.0,
+            "confirmation_score_required": self.rules.minimum_confirmation_score,
+            "confirmation_duration_seconds": 0.0,
+            "confirmation_duration_required_seconds": self.rules.confirmation_minimum_duration_seconds,
         }
-
-    def _candidate_matches(self, current: PoseObservation, history: tuple[PoseObservation, ...]) -> list[str]:
-        """Применить независимые статические правила положения тела."""
-        context = RuleContext(
-            current, history, self.config.pose.keypoint_confidence_threshold,
-            self.rules.body_axis_minimum_length_ratio,
-        )
-        return [match for rule in self._candidate_rules if (match := rule.evaluate(context)) is not None]
-
-    def _confirmation_matches(self, current: PoseObservation, history: tuple[PoseObservation, ...]) -> list[str]:
-        """Применить независимые динамические правила подтверждения падения."""
-        context = RuleContext(
-            current, history, self.config.pose.keypoint_confidence_threshold,
-            self.rules.body_axis_minimum_length_ratio,
-        )
-        return [match for rule in self._confirmation_rules if (match := rule.evaluate(context)) is not None]
 
     @staticmethod
     def _iou(first: tuple[float, float, float, float], second: tuple[float, float, float, float]) -> float:
