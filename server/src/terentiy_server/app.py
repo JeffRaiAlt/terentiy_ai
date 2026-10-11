@@ -67,7 +67,7 @@ def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[Se
     упорядоченного потока кадров агента от остальных worker-процессов.
     """
     settings, engine, sessions, storage = _build_infrastructure(config_path, "WORKER")
-    return settings, engine, PostgresMlJobQueue(sessions, storage, settings.worker, settings.clips, worker_id)
+    return settings, engine, PostgresMlJobQueue(sessions, storage, settings.worker, settings.clips, worker_id, settings.zones)
 
 
 def create_app(config_path: str | Path | None = None) -> FastAPI:

@@ -783,6 +783,24 @@ class PoseRuleTests(unittest.TestCase):
         self.assertEqual({}, analyzer._tracks[agent_id])
         self.assertNotIn((agent_id, 1), analyzer._last_fall_at)
 
+    def test_zone_failure_does_not_break_frame_analysis(self) -> None:
+        analyzer = object.__new__(ServerFrameAnalyzer)
+
+        class BrokenZones:
+            reset_calls: list[str] = []
+
+            def evaluate(self, *args: object) -> list[dict]:
+                raise RuntimeError("broken zone data")
+
+            def reset_agent(self, agent_id: str) -> None:
+                self.reset_calls.append(agent_id)
+
+        analyzer._zones = BrokenZones()
+        item = SimpleNamespace(agent_id="agent", frame_id="frame", captured_at=BASE_TIME, zones=(object(),))
+        with self.assertLogs("terentiy_server.ml.analyzer", level="ERROR"):
+            self.assertEqual([], analyzer._evaluate_zones(item, 640, 480, []))
+        self.assertEqual(["agent"], BrokenZones.reset_calls)
+
     def test_changed_virtual_source_clears_agent_tracks_and_cooldown(self) -> None:
         analyzer = self._fall_analyzer(cooldown_seconds=30)
         agent_id = "agent"

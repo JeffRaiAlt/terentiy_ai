@@ -16,6 +16,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from terentiy_server.domain.types import OnnxPersonDetector, PersonProvider, PoseProvider
+from terentiy_server.ml.zones import ZoneRuleConfig, validate_timezone
 
 
 _ENV_VALUE = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?::-(?P<default>[^}]*))?\}")
@@ -178,6 +179,7 @@ class MlConfig:
     tracking_max_consecutive_pose_misses: int
     tracking_iou_threshold: float
     fall_cooldown_seconds: float
+    zones: ZoneRuleConfig = ZoneRuleConfig()
 
 
 @dataclass(frozen=True)
@@ -185,6 +187,16 @@ class ClipCommandConfig:
     """Длина окна видео до и после подтверждённого кадра падения."""
     before_seconds: float
     after_seconds: float
+
+
+@dataclass(frozen=True)
+class ZoneStorageConfig:
+    """Хранение критических зон: часовой пояс дома по умолчанию и срок жизни событий."""
+    # Часы в расписаниях условий считаются по часам дома. Пока приложение не
+    # задало пояс агента (``zone_settings``), используется этот.
+    default_timezone: str = "Europe/Moscow"
+    # События зон старше этого срока удаляет worker.
+    event_retention_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -200,6 +212,7 @@ class ServerSettings:
     worker: WorkerConfig
     ml: MlConfig
     clips: ClipCommandConfig
+    zones: ZoneStorageConfig = ZoneStorageConfig()
 
     @classmethod
     def from_file(cls, path: str | Path) -> ServerSettings:
@@ -236,7 +249,13 @@ class ServerSettings:
         ml = section("ml")
         person = ml.get("person", {})
         pose = ml.get("pose", {})
+        zones = ml.get("zones", {})
+        if not isinstance(zones, dict):
+            raise ValueError(f"[ml.zones] must be a table in {config_path}")
         clips = section("clips")
+        zone_storage = data.get("zones", {})
+        if not isinstance(zone_storage, dict):
+            raise ValueError(f"[zones] must be a table in {config_path}")
 
         level = str(logging.get("level", "INFO")).upper()
         # ``file_path`` was the original shared destination.  Retain it for
@@ -329,10 +348,24 @@ class ServerSettings:
                 tracking_max_consecutive_pose_misses=int(_positive(int(ml.get("tracking_max_consecutive_pose_misses", 4)), "ml.tracking_max_consecutive_pose_misses")),
                 tracking_iou_threshold=float(ml.get("tracking_iou_threshold", 0.2)),
                 fall_cooldown_seconds=float(_positive(float(ml.get("fall_cooldown_seconds", 30)), "ml.fall_cooldown_seconds", zero_allowed=True)),
+                zones=ZoneRuleConfig(
+                    enter_frames=int(_positive(int(zones.get("enter_frames", 2)), "ml.zones.enter_frames")),
+                    exit_grace_seconds=float(_positive(float(zones.get("exit_grace_seconds", 5)), "ml.zones.exit_grace_seconds", zero_allowed=True)),
+                    absence_arm_seconds=float(_positive(float(zones.get("absence_arm_seconds", 60)), "ml.zones.absence_arm_seconds", zero_allowed=True)),
+                    cooldown_seconds=float(_positive(float(zones.get("cooldown_seconds", 600)), "ml.zones.cooldown_seconds", zero_allowed=True)),
+                    visit_min_seconds=float(_positive(float(zones.get("visit_min_seconds", 20)), "ml.zones.visit_min_seconds")),
+                    coverage_gap_seconds=float(_positive(float(zones.get("coverage_gap_seconds", 60)), "ml.zones.coverage_gap_seconds")),
+                    unverified_ratio=float(_positive(float(zones.get("unverified_ratio", 0.1)), "ml.zones.unverified_ratio", zero_allowed=True)),
+                    state_checkpoint_seconds=float(_positive(float(zones.get("state_checkpoint_seconds", 30)), "ml.zones.state_checkpoint_seconds")),
+                ),
             ),
             clips=ClipCommandConfig(
                 before_seconds=float(_positive(float(clips.get("before_seconds", 15)), "clips.before_seconds", zero_allowed=True)),
                 after_seconds=float(_positive(float(clips.get("after_seconds", 15)), "clips.after_seconds", zero_allowed=True)),
+            ),
+            zones=ZoneStorageConfig(
+                default_timezone=validate_timezone(zone_storage.get("default_timezone", "Europe/Moscow")),
+                event_retention_days=int(_positive(int(zone_storage.get("event_retention_days", 30)), "zones.event_retention_days")),
             ),
         )
         # Проверки диапазонов оставлены после сборки: сообщения об ошибке называют

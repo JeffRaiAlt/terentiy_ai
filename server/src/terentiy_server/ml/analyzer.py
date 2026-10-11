@@ -35,6 +35,7 @@ from terentiy_server.ml.pose_rules import (AspectRatioPositionRule, BodyOrientat
                                            filter_keypoint_confidence, has_minimum_keypoint_span)
 from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
 from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleResult
+from terentiy_server.ml.zones import ZoneEvaluator
 
 
 LOGGER = logging.getLogger(__name__)
@@ -128,6 +129,14 @@ class ServerFrameAnalyzer:
         self._last_fall_at: dict[tuple[str, int], datetime] = {}
         self._pending_candidates: dict[tuple[str, int], datetime] = {}
         self._candidate_baselines: dict[tuple[str, int], PoseObservation] = {}
+        # Зоны — отдельный слой решения поверх тех же observations; правила
+        # падения о нём не знают. Лежащий человек определяется тем же порогом
+        # aspect ratio, что и candidate-правило положения.
+        self._zones = ZoneEvaluator(
+            config.zones,
+            config.pose.keypoint_confidence_threshold,
+            self.rules.aspect_minimum_ratio,
+        )
         self._counterfactual_baselines: dict[tuple[str, int], PoseObservation] = {}
         self._confirmation_started_at: dict[tuple[str, int], datetime] = {}
         self._confirmation_last_observed_at: dict[tuple[str, int], datetime] = {}
@@ -219,6 +228,10 @@ class ServerFrameAnalyzer:
         # по реальному времени захвата кадра, а не по времени внутри MP4,
         # которое используется только для физических скоростей pose-правил.
         fall = self._detect_fall(item.agent_id, item.captured_at, observations, self._rule_time(item))
+        # Зоны работают по реальному времени кадра: пользователь задаёт
+        # «дольше 10 минут» в часах, а не во времени внутри MP4.
+        height, width = image.shape[:2]
+        zones = self._evaluate_zones(item, width, height, observations)
         # Это публичный сохранённый контракт captured_frames.analysis_json.
         # Округление уменьшает размер JSON, не меняя точности, нужной правилам:
         # правила уже вычислены по исходным float до этой сериализации.
@@ -235,6 +248,7 @@ class ServerFrameAnalyzer:
             "pose_diagnostics": pose_diagnostics,
             "rule_configuration": {"fingerprint": self._rule_config_fingerprint, "values": self._rule_config},
             "fall": fall,
+            "zones": zones,
             "processing_time_ms": round((perf_counter() - started) * 1000, 3),
         }
         # Visual evidence is intentionally best-effort and opt-in.  It uses the
@@ -837,6 +851,20 @@ class ServerFrameAnalyzer:
         second_area = max(0.0, second[2] - second[0]) * max(0.0, second[3] - second[1])
         # Малый знаменатель защищает от вырожденных bbox и не создаёт NaN.
         return intersection / max(first_area + second_area - intersection, 1e-9)
+
+    def _evaluate_zones(self, item: MlWorkItem, width: int, height: int, observations: list[PoseObservation]) -> list[dict[str, Any]]:
+        """Оценить критические зоны кадра, не рискуя распознаванием падения.
+
+        Зоны — дополнительная функция: любая ошибка в них пишется в журнал, а
+        кадр обрабатывается дальше без результатов по зонам. Состояние зон
+        агента сбрасывается, чтобы не продолжать с возможно испорченного.
+        """
+        try:
+            return self._zones.evaluate(item.agent_id, item.captured_at, width, height, observations, item.zones)
+        except Exception:
+            LOGGER.exception("Zone evaluation failed; frame processed without zones | agent_id=%s | frame_id=%s", item.agent_id, item.frame_id)
+            self._zones.reset_agent(item.agent_id)
+            return []
 
     @staticmethod
     def _observation_json(value: PoseObservation) -> dict[str, Any]:

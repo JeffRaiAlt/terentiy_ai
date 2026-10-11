@@ -35,6 +35,48 @@ class FallEventStatus(StrEnum):
     CONFIRMED = "confirmed"
 
 
+class EventType(StrEnum):
+    """Тип события в общей мобильной ленте."""
+    POSSIBLE_FALL = "possible_fall"
+    ZONE_ENTERED = "zone_entered"
+    ZONE_DWELL = "zone_dwell"
+    ZONE_ABSENCE = "zone_absence"
+    ZONE_MISSED_WINDOW = "zone_missed_window"
+    ZONE_NO_VISIT = "zone_no_visit"
+    # Условие «не посетил» не удалось проверить: камера часть времени молчала.
+    ZONE_UNVERIFIED = "zone_unverified"
+
+
+class ZoneTriggerType(StrEnum):
+    """Условие, при котором критическая зона формирует событие."""
+    INSTANT = "instant"
+    DWELL = "dwell"
+    ABSENCE = "absence"
+    # Ни разу не зашёл в зону за время расписания (окно «с __ до __»).
+    MISSED_WINDOW = "missed_window"
+    # Ни разу не зашёл в зону за N дней (скользящий период).
+    NO_VISIT = "no_visit"
+
+
+class ZoneTemplate(StrEnum):
+    """Шаблон зоны из мобильного приложения; на логику сервера не влияет."""
+    WINDOW = "window"
+    DOOR = "door"
+    STOVE = "stove"
+    BATHROOM = "bathroom"
+    BED = "bed"
+    CUSTOM = "custom"
+
+
+ZONE_EVENT_TYPES: dict[ZoneTriggerType, EventType] = {
+    ZoneTriggerType.INSTANT: EventType.ZONE_ENTERED,
+    ZoneTriggerType.DWELL: EventType.ZONE_DWELL,
+    ZoneTriggerType.ABSENCE: EventType.ZONE_ABSENCE,
+    ZoneTriggerType.MISSED_WINDOW: EventType.ZONE_MISSED_WINDOW,
+    ZoneTriggerType.NO_VISIT: EventType.ZONE_NO_VISIT,
+}
+
+
 class AgentCommandType(StrEnum):
     """Действие, которое server просит выполнить edge-агента."""
     UPLOAD_CLIP = "upload_clip"

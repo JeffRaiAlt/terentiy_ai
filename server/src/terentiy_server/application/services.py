@@ -19,13 +19,14 @@ from uuid import UUID, uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
-from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig
+from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig, ZoneStorageConfig
 from terentiy_server.domain.types import (
     AgentCommandStatus, AgentCommandType, FallEventStatus, MediaKind, MlJobStatus,
-    PrincipalType, can_transition_command, command_status, COMMAND_TERMINAL_STATUSES,
+    PrincipalType, ZoneTriggerType, can_transition_command, command_status, COMMAND_TERMINAL_STATUSES,
 )
 from terentiy_server.application.installations import InstallationCodeRegistry
-from terentiy_server.persistence.models import AccessToken, Agent, AgentCommand, AgentMlLease, AgentStatus, CapturedFrame, FallEvent, Household, MediaAsset, MlJob, MobileDevice
+from terentiy_server.ml.zones import ZoneDefinition, parse_schedule
+from terentiy_server.persistence.models import AccessToken, Agent, AgentCommand, AgentMlLease, AgentStatus, CapturedFrame, FallEvent, Household, MediaAsset, MlJob, MobileDevice, Zone, ZoneEvent, ZoneRule, ZoneSettings
 from terentiy_server.persistence.storage import FileSystemMediaStorage
 from terentiy_server.security.hashing import password_hash, password_matches, token_hash
 
@@ -107,6 +108,72 @@ class MlWorkItem:
     source_video_started_at_seconds: float | None = None
     source_video_ended_at_seconds: float | None = None
     source_video_offset_seconds: float | None = None
+    # Условия зон агента на момент claim. Analyzer не читает БД сам.
+    zones: tuple[ZoneDefinition, ...] = ()
+
+
+def zone_definition(zone: Zone, rule: ZoneRule, timezone_name: str) -> ZoneDefinition:
+    """Соединить место и одно его условие в снимок для worker.
+
+    Часы расписания считаются по часам дома (``timezone_name``). Бросает
+    ``ValueError``/``TypeError`` на повреждённых данных: вызывающий решает,
+    пропустить ли такое условие.
+    """
+    return ZoneDefinition(
+        zone_id=zone.id,
+        version=zone.version,
+        name=zone.name,
+        polygon=tuple((float(x), float(y)) for x, y in zone.polygon_json),
+        trigger_type=ZoneTriggerType(rule.trigger_type),
+        trigger_seconds=rule.trigger_seconds,
+        schedule=parse_schedule(rule.schedule_json, timezone_name),
+        rule_id=rule.id,
+        rule_version=rule.version,
+        state=dict(rule.state_json) if isinstance(rule.state_json, dict) else None,
+    )
+
+
+def _without_rule_state(analysis: dict[str, Any]) -> dict[str, Any]:
+    """Копия анализа для ``captured_frames.analysis_json`` без снимков состояния условий.
+
+    Снимок нужен только для записи в ``zone_rules.state_json``; хранить его в
+    каждом кадре — лишний объём.
+    """
+    zones = analysis.get("zones")
+    if not isinstance(zones, list):
+        return analysis
+    return {**analysis, "zones": [
+        {key: value for key, value in item.items() if key != "rule_state"} if isinstance(item, dict) else item
+        for item in zones
+    ]}
+
+
+def _active_zones(session: Session, agent_id: str, default_timezone: str) -> tuple[ZoneDefinition, ...]:
+    """Все условия неудалённых зон агента, по одному снимку на условие.
+
+    Повреждённое условие (например, записанное в таблицу в обход API)
+    пропускается с предупреждением: зоны — дополнительная функция и не должны
+    останавливать обработку кадров и распознавание падений.
+    """
+    settings = session.get(ZoneSettings, agent_id)
+    timezone_name = settings.timezone if settings is not None and settings.timezone else default_timezone
+    rows = session.execute(
+        select(Zone, ZoneRule)
+        .join(ZoneRule, ZoneRule.zone_id == Zone.id)
+        .where(
+            Zone.agent_id == agent_id,
+            Zone.deleted_at.is_(None),
+            ZoneRule.deleted_at.is_(None),
+        )
+        .order_by(Zone.created_at, ZoneRule.created_at)
+    ).all()
+    definitions = []
+    for zone, rule in rows:
+        try:
+            definitions.append(zone_definition(zone, rule, timezone_name))
+        except (TypeError, ValueError) as error:
+            LOGGER.warning("Zone rule skipped: invalid data | agent_id=%s | zone_id=%s | rule_id=%s | error=%s", agent_id, zone.id, rule.id, error)
+    return tuple(definitions)
 
 
 class IdentityService:
@@ -404,8 +471,11 @@ worker весь поток конкретного агента. Вторая с�
 in-memory pose history между соседними кадрами.
 """
 
-    def __init__(self, sessions: sessionmaker[Session], storage: FileSystemMediaStorage, worker: WorkerConfig, clips: ClipCommandConfig, worker_id: str) -> None:
+    def __init__(self, sessions: sessionmaker[Session], storage: FileSystemMediaStorage, worker: WorkerConfig, clips: ClipCommandConfig, worker_id: str, zones: ZoneStorageConfig = ZoneStorageConfig()) -> None:
         self.sessions, self.storage, self.worker, self.clips, self.worker_id = sessions, storage, worker, clips, worker_id
+        self.zones = zones
+        # Устаревшие события зон удаляются не чаще раза в час, попутно с complete().
+        self._next_zone_purge_at: datetime | None = None
 
     def claim_next(self) -> MlWorkItem | None:
         """Вернуть следующую eligible job и атомарно перевести её в running.
@@ -452,7 +522,7 @@ in-memory pose history между соседними кадрами.
                     lease.worker_id, lease.expires_at, lease.updated_at = self.worker_id, expires_at, now
                 job.status, job.attempts, job.locked_at = MlJobStatus.RUNNING, job.attempts + 1, now
                 source = media.metadata_json
-                return MlWorkItem(job.id, frame.id, frame.agent_id, frame.camera_id, frame.captured_at, media.id, media.storage_key, job.attempts, source.get("source_video_name"), source.get("source_video_started_at_seconds"), source.get("source_video_ended_at_seconds"), source.get("source_video_offset_seconds"))
+                return MlWorkItem(job.id, frame.id, frame.agent_id, frame.camera_id, frame.captured_at, media.id, media.storage_key, job.attempts, source.get("source_video_name"), source.get("source_video_started_at_seconds"), source.get("source_video_ended_at_seconds"), source.get("source_video_offset_seconds"), _active_zones(session, frame.agent_id, self.zones.default_timezone))
             return None
 
     def complete(self, item: MlWorkItem, analysis: dict[str, Any], *, fall_detected: bool) -> dict[str, str | None]:
@@ -468,14 +538,16 @@ in-memory pose history между соседними кадрами.
             frame = session.get(CapturedFrame, job.frame_id)
             if frame is None: raise RuntimeError(f"ML job has no frame: {item.job_id}")
             self._require_active_lease(session, frame.agent_id, job, item)
-            frame.analysis_json = analysis; job.status, job.completed_at, job.error_message = MlJobStatus.COMPLETED, utc_now(), None
+            frame.analysis_json = _without_rule_state(analysis); job.status, job.completed_at, job.error_message = MlJobStatus.COMPLETED, utc_now(), None
+            self._record_zone_events(session, frame, analysis)
+            self._purge_old_zone_events(session)
             if not fall_detected: return {"event_id": None, "command_id": None}
             event = session.scalar(select(FallEvent).where(FallEvent.frame_id == frame.id))
             if event is not None:
                 command = session.scalar(select(AgentCommand).where(AgentCommand.event_id == event.id))
                 return {"event_id": event.id, "command_id": command.id if command else None}
             event_id, command_id = str(uuid4()), str(uuid4())
-            event = FallEvent(id=event_id, agent_id=frame.agent_id, frame_id=frame.id, captured_at=frame.captured_at, status=FallEventStatus.CONFIRMED, analysis_json=analysis, clip_media_id=None, created_at=utc_now())
+            event = FallEvent(id=event_id, agent_id=frame.agent_id, frame_id=frame.id, captured_at=frame.captured_at, status=FallEventStatus.CONFIRMED, analysis_json=frame.analysis_json, clip_media_id=None, created_at=utc_now())
             session.add(event); session.flush([event])
             payload = {"event_id": event_id, "captured_at": utc_iso(frame.captured_at), "before_seconds": self.clips.before_seconds, "after_seconds": self.clips.after_seconds}
             frame_media = session.get(MediaAsset, frame.media_id)
@@ -486,6 +558,75 @@ in-memory pose history между соседними кадрами.
                 payload.update({key: source.get(key) for key in ("source_video_name", "source_video_started_at_seconds", "source_video_ended_at_seconds", "source_video_offset_seconds")})
             session.add(AgentCommand(id=command_id, agent_id=frame.agent_id, event_id=event_id, type=AgentCommandType.UPLOAD_CLIP, payload_json=payload, status=AgentCommandStatus.PENDING, result_json=None, error_code=None, error_message=None, created_at=utc_now(), delivered_at=None, acknowledged_at=None))
             return {"event_id": event_id, "command_id": command_id}
+
+    @staticmethod
+    def _record_zone_events(session: Session, frame: CapturedFrame, analysis: dict[str, Any]) -> list[str]:
+        """Сохранить результат зон кадра: события, снимки состояния условий и визиты.
+
+        Условия и зоны кадра загружаются двумя запросами, а не по одному на
+        условие. Снимок состояния пишется условным ``UPDATE … WHERE version``:
+        если условие изменили после claim, снимок старой версии не попадёт в
+        новую. Unique ``(frame_id, rule_id)`` и предварительная проверка делают
+        повторную обработку кадра идемпотентной. Условие или зона, удалённые
+        между claim и complete, событий не получают.
+        """
+        results = [result for result in analysis.get("zones") or [] if isinstance(result, dict) and result.get("rule_id")]
+        if not results:
+            return []
+        rules = {rule.id: rule for rule in session.scalars(select(ZoneRule).where(ZoneRule.id.in_({str(result["rule_id"]) for result in results})))}
+        zones = {zone.id: zone for zone in session.scalars(select(Zone).where(Zone.id.in_({rule.zone_id for rule in rules.values()})))} if rules else {}
+        existing = set(session.scalars(select(ZoneEvent.rule_id).where(ZoneEvent.frame_id == frame.id)))
+        created: list[str] = []
+        for result in results:
+            rule = rules.get(str(result["rule_id"]))
+            zone = zones.get(rule.zone_id) if rule is not None else None
+            if rule is None or rule.deleted_at is not None or zone is None or zone.deleted_at is not None or zone.agent_id != frame.agent_id:
+                continue
+            visit_at = parse_timestamp(result["visit_at"], "visit_at") if result.get("visit_at") else None
+            if visit_at is not None and (zone.last_visit_at is None or as_utc(zone.last_visit_at) < visit_at):
+                zone.last_visit_at = visit_at
+            if isinstance(result.get("rule_state"), dict) and result.get("rule_version") is not None:
+                session.execute(
+                    update(ZoneRule)
+                    .where(ZoneRule.id == rule.id, ZoneRule.version == result["rule_version"], ZoneRule.deleted_at.is_(None))
+                    .values(state_json=result["rule_state"])
+                    .execution_options(synchronize_session=False)
+                )
+            event = result.get("event")
+            if not isinstance(event, dict) or rule.id in existing:
+                continue
+            event_id = str(uuid4())
+            session.add(ZoneEvent(
+                id=event_id,
+                agent_id=frame.agent_id,
+                zone_id=zone.id,
+                rule_id=rule.id,
+                frame_id=frame.id,
+                event_type=str(event["event_type"]),
+                captured_at=frame.captured_at,
+                occupied_since=parse_timestamp(event["occupied_since"], "occupied_since") if event.get("occupied_since") else None,
+                left_at=parse_timestamp(event["left_at"], "left_at") if event.get("left_at") else None,
+                period_start=parse_timestamp(event["period_start"], "period_start") if event.get("period_start") else None,
+                period_end=parse_timestamp(event["period_end"], "period_end") if event.get("period_end") else None,
+                zone_snapshot_json=event.get("zone") or {},
+                analysis_json={"zone": {key: value for key, value in result.items() if key not in ("event", "rule_state")}, "track_ids": event.get("track_ids", []), "uncovered_seconds": event.get("uncovered_seconds")},
+                created_at=utc_now(),
+            ))
+            existing.add(rule.id)
+            created.append(event_id)
+            LOGGER.info("Zone event created | agent_id=%s | zone_id=%s | rule_id=%s | event_id=%s | type=%s | frame_id=%s", frame.agent_id, zone.id, rule.id, event_id, event["event_type"], frame.id)
+        return created
+
+    def _purge_old_zone_events(self, session: Session) -> None:
+        """Удалить события зон старше ``zones.event_retention_days`` — не чаще раза в час."""
+        now = utc_now()
+        if self._next_zone_purge_at is not None and now < self._next_zone_purge_at:
+            return
+        self._next_zone_purge_at = now + timedelta(hours=1)
+        cutoff = now - timedelta(days=self.zones.event_retention_days)
+        removed = session.execute(delete(ZoneEvent).where(ZoneEvent.captured_at < cutoff)).rowcount
+        if removed:
+            LOGGER.info("Old zone events removed | count=%s | before=%s", removed, utc_iso(cutoff))
 
     def fail(self, item: MlWorkItem, error: str) -> None:
         """Вернуть failed inference в queued либо terminal failed после лимита."""
