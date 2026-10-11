@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Terentiy API
-  version: 1.0.0
+  version: 1.1.0
   description: >-
     The sole integration boundary between the independent Terentiy server,
     edge agent and mobile emulator.
@@ -188,17 +188,135 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/MediaAccepted'
+  /api/v1/agents/{agent_id}/current-frame:
+    get:
+      operationId: getCurrentFrame
+      description: Mobile only. Full schema in mobile-server.openapi.yaml.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200': { description: Latest frame metadata. }
+        '404': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/{agent_id}/zone-settings:
+    put:
+      operationId: updateZoneSettings
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: Home time zone for condition schedules. }
+        '422': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/{agent_id}/zones:
+    get:
+      operationId: listZones
+      description: Mobile only. Full schema in mobile-server.openapi.yaml.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200': { description: Zones of the agent. }
+    post:
+      operationId: createZone
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '201': { description: Zone created. }
+        '422': { $ref: '#/components/responses/ServiceError' }
+  /api/v1/agents/{agent_id}/zones/{zone_id}:
+    put:
+      operationId: updateZone
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - name: zone_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: Zone updated. }
+        '409': { $ref: '#/components/responses/ServiceError' }
+    delete:
+      operationId: deleteZone
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - name: zone_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Zone deleted. }
+  /api/v1/agents/{agent_id}/zones/{zone_id}/rules:
+    post:
+      operationId: createZoneRule
+      description: Mobile only. Full schema in mobile-server.openapi.yaml.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - { name: zone_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '201': { description: Condition created. }
+  /api/v1/agents/{agent_id}/zones/{zone_id}/rules/{rule_id}:
+    put:
+      operationId: updateZoneRule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - { name: zone_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: rule_id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: Condition updated. }
+        '409': { $ref: '#/components/responses/ServiceError' }
+    delete:
+      operationId: deleteZoneRule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - { name: zone_id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: rule_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '204': { description: Condition deleted. }
   /api/v1/events:
     get:
-      operationId: listFallEvents
+      operationId: listEvents
       security: [{ bearerAuth: [] }]
       parameters:
         - name: agent_id
           in: query
           schema: { type: string, format: uuid }
+        - name: event_type
+          in: query
+          schema: { type: string, enum: [possible_fall, zone_entered, zone_dwell, zone_absence, zone_missed_window, zone_no_visit, zone_unverified] }
       responses:
         '200':
-          description: Confirmed fall events in caller's household.
+          description: Confirmed falls and zone events in caller's household.
           content:
             application/json:
               schema:
@@ -397,13 +515,15 @@ components:
           type: array
           items:
             type: object
-            required: [id, agent_id, frame_id, frame_media_id, captured_at, status, clip_media_id]
+            required: [id, agent_id, event_type, frame_id, frame_media_id, captured_at, status, clip_media_id, zone]
             properties:
               id: { type: string, format: uuid }
+              event_type: { type: string, enum: [possible_fall, zone_entered, zone_dwell, zone_absence, zone_missed_window, zone_no_visit, zone_unverified] }
               agent_id: { type: string, format: uuid }
-              frame_id: { type: string, format: uuid }
-              frame_media_id: { type: string, format: uuid }
+              frame_id: { type: [string, 'null'], format: uuid }
+              frame_media_id: { type: [string, 'null'], format: uuid }
               captured_at: { type: string, format: date-time }
               status: { type: string }
               analysis: { type: object, additionalProperties: true }
-              clip_media_id: { type: string, format: uuid }
+              clip_media_id: { type: [string, 'null'], format: uuid }
+              zone: { type: [object, 'null'], additionalProperties: true }

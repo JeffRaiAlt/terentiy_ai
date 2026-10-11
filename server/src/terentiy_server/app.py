@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from terentiy_server.application.api import create_http_app
 from terentiy_server.application.installations import InstallationCodeRegistry
-from terentiy_server.application.services import AgentService, IdentityService, MlJobQueue, MobileReadService, PostgresMlJobQueue
+from terentiy_server.application.services import AgentService, IdentityService, MlJobQueue, MobileReadService, PostgresMlJobQueue, ZoneService
 from terentiy_server.config.settings import ServerSettings, config_path_from_environment
 from terentiy_server.diagnostics.logging_setup import configure_logging
 from terentiy_server.persistence.database import check_database, create_database_engine, create_session_factory
@@ -78,7 +78,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     endpoints получают сервисы через замыкание ``create_http_app``.
     """
     settings, engine, identity, agents, mobile = build_api_components(config_path or config_path_from_environment())
-    app = create_http_app(identity, agents, mobile, lambda: check_database(identity.sessions))
+    app = create_http_app(identity, agents, mobile, lambda: check_database(identity.sessions), ZoneService(identity.sessions, settings.http, settings.zones))
     app.state.settings = settings
     app.state.engine = engine
 

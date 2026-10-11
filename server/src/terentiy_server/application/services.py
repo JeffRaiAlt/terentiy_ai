@@ -16,16 +16,16 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig, ZoneStorageConfig
 from terentiy_server.domain.types import (
-    AgentCommandStatus, AgentCommandType, FallEventStatus, MediaKind, MlJobStatus,
-    PrincipalType, ZoneTriggerType, can_transition_command, command_status, COMMAND_TERMINAL_STATUSES,
+    AgentCommandStatus, AgentCommandType, EventType, FallEventStatus, MediaKind, MlJobStatus,
+    PrincipalType, ZoneTemplate, ZoneTriggerType, can_transition_command, command_status, COMMAND_TERMINAL_STATUSES,
 )
 from terentiy_server.application.installations import InstallationCodeRegistry
-from terentiy_server.ml.zones import ZoneDefinition, parse_schedule
+from terentiy_server.ml.zones import ZoneDefinition, parse_schedule, polygon_error, validate_timezone
 from terentiy_server.persistence.models import AccessToken, Agent, AgentCommand, AgentMlLease, AgentStatus, CapturedFrame, FallEvent, Household, MediaAsset, MlJob, MobileDevice, Zone, ZoneEvent, ZoneRule, ZoneSettings
 from terentiy_server.persistence.storage import FileSystemMediaStorage
 from terentiy_server.security.hashing import password_hash, password_matches, token_hash
@@ -417,26 +417,63 @@ class MobileReadService:
                 items.append({"id": agent.id, "household_id": agent.household_id, "name": agent.name, "camera_id": agent.camera_id, "software_version": agent.software_version, "created_at": utc_iso(agent.created_at), "reported_at": utc_iso(reported_at) if reported_at else None, "agent_online": status.agent_online if status else None, "camera_connected": status.camera_connected if status else None, "stream_active": status.stream_active if status else None, "queue_size": status.queue_size if status else None, "last_frame_at": utc_iso(status.last_frame_at) if status and status.last_frame_at else None, "online": online})
             return {"items": items}
 
-    def list_fall_events(self, mobile_id: str, agent_id: str | None = None) -> dict[str, list[dict[str, Any]]]:
-        """Return only complete, downloadable fall events for one household.
+    def list_events(self, mobile_id: str, agent_id: str | None = None, event_type: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """Вернуть общую ленту событий household: падения и события зон.
 
-        A detected fall stays internal while the agent records/uploads evidence.
-        The mobile UI therefore never receives a card whose clip download button
-        cannot work: visible events always carry both frame and clip media IDs.
+        Падение остаётся внутренним, пока агент не загрузит клип: карточка
+        падения в UI всегда имеет рабочую кнопку видео. Для zone-события
+        обязательное доказательство — кадр, ``clip_media_id`` равен ``null``.
         """
+        if event_type is not None:
+            try:
+                event_type = EventType(event_type).value
+            except ValueError as error:
+                raise ServiceError(422, "invalid_request", "event_type is not supported") from error
         with self.sessions() as session:
-            statement = (
-                select(FallEvent, Agent, CapturedFrame)
-                .join(Agent, Agent.id == FallEvent.agent_id)
-                .join(CapturedFrame, CapturedFrame.id == FallEvent.frame_id)
-                .where(
-                    Agent.household_id == _mobile_household(session, mobile_id),
-                    FallEvent.clip_media_id.is_not(None),
+            household_id = _mobile_household(session, mobile_id)
+            items: list[tuple[datetime, dict[str, Any]]] = []
+            if event_type in (None, EventType.POSSIBLE_FALL):
+                statement = (
+                    select(FallEvent, CapturedFrame)
+                    .join(Agent, Agent.id == FallEvent.agent_id)
+                    .join(CapturedFrame, CapturedFrame.id == FallEvent.frame_id)
+                    .where(Agent.household_id == household_id, FallEvent.clip_media_id.is_not(None))
                 )
-            )
-            if agent_id: statement = statement.where(FallEvent.agent_id == agent_id)
-            rows = session.execute(statement.order_by(FallEvent.captured_at.desc())).all()
-            return {"items": [{"id": event.id, "agent_id": event.agent_id, "frame_id": event.frame_id, "frame_media_id": frame.media_id, "captured_at": utc_iso(event.captured_at), "status": event.status, "analysis": event.analysis_json, "clip_media_id": event.clip_media_id, "created_at": utc_iso(event.created_at)} for event, _agent_row, frame in rows]}
+                if agent_id: statement = statement.where(FallEvent.agent_id == agent_id)
+                for event, frame in session.execute(statement).all():
+                    items.append((as_utc(event.captured_at), {"id": event.id, "agent_id": event.agent_id, "event_type": EventType.POSSIBLE_FALL.value, "frame_id": event.frame_id, "frame_media_id": frame.media_id, "captured_at": utc_iso(event.captured_at), "status": event.status, "analysis": event.analysis_json, "clip_media_id": event.clip_media_id, "zone": None, "created_at": utc_iso(event.created_at)}))
+            if event_type != EventType.POSSIBLE_FALL:
+                # Outer join: кадр события мог быть удалён (``frame_id`` → NULL),
+                # а карточке хватает снимка зоны.
+                statement = (
+                    select(ZoneEvent, CapturedFrame)
+                    .join(Agent, Agent.id == ZoneEvent.agent_id)
+                    .outerjoin(CapturedFrame, CapturedFrame.id == ZoneEvent.frame_id)
+                    .where(Agent.household_id == household_id)
+                )
+                if agent_id: statement = statement.where(ZoneEvent.agent_id == agent_id)
+                if event_type: statement = statement.where(ZoneEvent.event_type == event_type)
+                for event, frame in session.execute(statement).all():
+                    snapshot = dict(event.zone_snapshot_json)
+                    zone = {
+                        "zone_id": event.zone_id,
+                        "rule_id": event.rule_id,
+                        "name": snapshot.get("name"),
+                        "polygon": snapshot.get("polygon"),
+                        "trigger": snapshot.get("trigger"),
+                        "schedule": snapshot.get("schedule"),
+                        "occupied_since": utc_iso(event.occupied_since) if event.occupied_since else None,
+                        "left_at": utc_iso(event.left_at) if event.left_at else None,
+                        "period_start": utc_iso(event.period_start) if event.period_start else None,
+                        "period_end": utc_iso(event.period_end) if event.period_end else None,
+                    }
+                    items.append((as_utc(event.captured_at), {"id": event.id, "agent_id": event.agent_id, "event_type": event.event_type, "frame_id": event.frame_id, "frame_media_id": frame.media_id if frame is not None else None, "captured_at": utc_iso(event.captured_at), "status": FallEventStatus.CONFIRMED.value, "analysis": event.analysis_json, "clip_media_id": None, "zone": zone, "created_at": utc_iso(event.created_at)}))
+            items.sort(key=lambda pair: pair[0], reverse=True)
+            return {"items": [item for _captured_at, item in items]}
+
+    def list_fall_events(self, mobile_id: str, agent_id: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        """Совместимый вызов только для падений."""
+        return self.list_events(mobile_id, agent_id, EventType.POSSIBLE_FALL.value)
 
     def read_media(self, mobile_id: str, media_id: str) -> tuple[bytes, str]:
         """Авторизованно прочитать bytes media asset через join с household агента."""
@@ -446,6 +483,396 @@ class MobileReadService:
             asset, _agent_row = row
             try: return self.storage.read(asset.storage_key), asset.content_type
             except FileNotFoundError as error: raise ServiceError(404, "media_not_found", "Media file is unavailable") from error
+
+
+MAX_ZONES_PER_AGENT = 10
+MAX_RULES_PER_ZONE = 5
+MAX_ZONE_NAME_LENGTH = 40
+# «Дольше …» и «ушёл и не вернулся …»: от 10 секунд до 4 часов.
+ZONE_TRIGGER_SECONDS_RANGE = (10, 14_400)
+# «Не посещал N дней»: целое число суток, верхнюю границу выбирает пользователь.
+ZONE_NO_VISIT_DAYS_RANGE = (1, 30)
+DAY_SECONDS = 86_400
+
+
+class ZoneService:
+    """Критические зоны агента: места, их условия, настройки и кадр для разметки.
+
+    Зону можно создать сразу с условиями, добавить условие к существующей или
+    одним запросом сохранить место вместе с итоговым списком условий —
+    последнее атомарно и используется редактором приложения.
+
+    Mobile token видит только агентов своего household; чужой агент неотличим
+    от несуществующего (``404``). Изменение зоны или условия увеличивает его
+    ``version``, а ``PUT`` требует текущую версию (оптимистическая блокировка).
+    Любое изменение увеличивает ``zone_settings.zones_version`` агента.
+    """
+
+    def __init__(self, sessions: sessionmaker[Session], http: HttpConfig, zones: ZoneStorageConfig = ZoneStorageConfig()) -> None:
+        self.sessions, self.http, self.zones = sessions, http, zones
+
+    def current_frame(self, mobile_id: str, agent_id: str) -> dict[str, Any]:
+        """Вернуть последний принятый кадр агента, если он не устарел."""
+        with self.sessions() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            frame = session.scalar(select(CapturedFrame).where(CapturedFrame.agent_id == agent_id).order_by(CapturedFrame.captured_at.desc()).limit(1))
+            max_age = timedelta(seconds=self.http.agent_offline_after_seconds)
+            if frame is None or utc_now() - as_utc(frame.received_at or frame.captured_at) > max_age:
+                raise ServiceError(404, "camera_unavailable", "No recent frame from this camera")
+            return {"frame_id": frame.id, "media_id": frame.media_id, "captured_at": utc_iso(frame.captured_at), "width": frame.width, "height": frame.height}
+
+    # --- настройки ------------------------------------------------------------
+
+    def update_settings(self, mobile_id: str, agent_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Задать часовой пояс дома: по нему считаются часы во всех расписаниях агента."""
+        try:
+            timezone_name = validate_timezone(body.get("timezone") if isinstance(body, dict) else None)
+        except ValueError as error:
+            raise ServiceError(422, "invalid_zone_settings", str(error)) from error
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            settings = self._settings(session, agent_id)
+            if settings.timezone != timezone_name:
+                settings.timezone = timezone_name
+                self._touch(settings)
+                LOGGER.info("Zone settings updated | agent_id=%s | timezone=%s", agent_id, timezone_name)
+            return self._settings_json(settings)
+
+    # --- зоны ---------------------------------------------------------------
+
+    def list_zones(self, mobile_id: str, agent_id: str) -> dict[str, Any]:
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            settings = self._settings(session, agent_id)
+            zones = list(session.scalars(
+                select(Zone).where(Zone.agent_id == agent_id, Zone.deleted_at.is_(None)).order_by(Zone.created_at)
+            ))
+            by_zone: dict[str, list[ZoneRule]] = {}
+            if zones:
+                for rule in session.scalars(
+                    select(ZoneRule)
+                    .where(ZoneRule.zone_id.in_([zone.id for zone in zones]), ZoneRule.deleted_at.is_(None))
+                    .order_by(ZoneRule.created_at)
+                ):
+                    by_zone.setdefault(rule.zone_id, []).append(rule)
+            return {
+                **self._settings_json(settings),
+                "items": [self._zone_json(zone, by_zone.get(zone.id, [])) for zone in zones],
+            }
+
+    def create_zone(self, mobile_id: str, agent_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Создать место и, если переданы, сразу его условия (``rules``)."""
+        raw_rules = self._raw_rules(body.get("rules", []))
+        with self.sessions.begin() as session:
+            agent = self._household_agent(session, mobile_id, agent_id)
+            values = self._zone_values(session, agent_id, body)
+            rule_values = [self._rule_values(item) for item in raw_rules]
+            count = session.scalar(select(func.count()).select_from(Zone).where(Zone.agent_id == agent_id, Zone.deleted_at.is_(None))) or 0
+            if count >= MAX_ZONES_PER_AGENT:
+                raise ServiceError(422, "zone_limit_reached", f"An agent can have at most {MAX_ZONES_PER_AGENT} zones")
+            now = utc_now()
+            zone = Zone(id=str(uuid4()), agent_id=agent_id, camera_id=agent.camera_id, version=1, created_at=now, updated_at=now, deleted_at=None, **values)
+            session.add(zone)
+            session.flush()
+            rules = [self._new_rule(zone.id, item, now) for item in rule_values]
+            session.add_all(rules)
+            self._touch(self._settings(session, agent_id))
+            session.flush()
+            LOGGER.info("Zone created | agent_id=%s | zone_id=%s | rules=%s", agent_id, zone.id, [rule.trigger_type for rule in rules])
+            return self._zone_json(zone, rules)
+
+    def update_zone(self, mobile_id: str, agent_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Изменить место и, если передан ``rules``, заменить список условий целиком.
+
+        Всё выполняется в одной транзакции: либо сохраняется и место, и
+        условия, либо ничего. В ``rules`` условие с ``rule_id`` остаётся (и
+        меняется, если отличается), без ``rule_id`` — создаётся, а условия
+        зоны, которых в списке нет, удаляются. Без ``rules`` условия не трогаются.
+        """
+        raw_rules = self._raw_rules(body["rules"]) if body.get("rules") is not None else None
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            zone = self._zone(session, agent_id, zone_id)
+            self._require_version(body, zone.version, "zone_version_conflict", "Zone was changed on another device")
+            values = self._zone_values(session, agent_id, body)
+            if "reference_frame_id" not in body:
+                values.pop("reference_media_id")
+            now = utc_now()
+            for name, value in values.items():
+                setattr(zone, name, value)
+            zone.version, zone.updated_at = zone.version + 1, now
+            if raw_rules is not None:
+                self._replace_rules(session, zone, raw_rules, now)
+            self._touch(self._settings(session, agent_id))
+            session.flush()
+            LOGGER.info("Zone updated | agent_id=%s | zone_id=%s | version=%s | rules_replaced=%s", agent_id, zone.id, zone.version, raw_rules is not None)
+            return self._zone_json(zone, self._rules(session, zone.id))
+
+    def delete_zone(self, mobile_id: str, agent_id: str, zone_id: str) -> None:
+        """Удалить место вместе с его условиями. Прошлые события остаются."""
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            zone = self._zone(session, agent_id, zone_id)
+            now = utc_now()
+            zone.deleted_at, zone.updated_at, zone.version = now, now, zone.version + 1
+            for rule in self._rules(session, zone.id):
+                self._soft_delete_rule(rule, now)
+            self._touch(self._settings(session, agent_id))
+            LOGGER.info("Zone deleted | agent_id=%s | zone_id=%s", agent_id, zone.id)
+
+    # --- условия ------------------------------------------------------------
+
+    def create_rule(self, mobile_id: str, agent_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Добавить условие к существующей зоне."""
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            zone = self._zone(session, agent_id, zone_id)
+            values = self._rule_values(body)
+            if len(self._rules(session, zone.id)) >= MAX_RULES_PER_ZONE:
+                raise ServiceError(422, "zone_rule_limit_reached", f"A zone can have at most {MAX_RULES_PER_ZONE} conditions")
+            rule = self._new_rule(zone.id, values, utc_now())
+            session.add(rule)
+            self._touch(self._settings(session, agent_id))
+            session.flush()
+            LOGGER.info("Zone rule created | zone_id=%s | rule_id=%s | trigger=%s", zone.id, rule.id, rule.trigger_type)
+            return self._rule_json(rule)
+
+    def update_rule(self, mobile_id: str, agent_id: str, zone_id: str, rule_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            zone = self._zone(session, agent_id, zone_id)
+            rule = self._rule(session, zone.id, rule_id)
+            self._require_version(body, rule.version, "zone_rule_version_conflict", "Condition was changed on another device")
+            self._apply_rule_values(rule, self._rule_values(body), utc_now())
+            self._touch(self._settings(session, agent_id))
+            LOGGER.info("Zone rule updated | zone_id=%s | rule_id=%s | version=%s", zone.id, rule.id, rule.version)
+            return self._rule_json(rule)
+
+    def delete_rule(self, mobile_id: str, agent_id: str, zone_id: str, rule_id: str) -> None:
+        with self.sessions.begin() as session:
+            self._household_agent(session, mobile_id, agent_id)
+            zone = self._zone(session, agent_id, zone_id)
+            rule = self._rule(session, zone.id, rule_id)
+            self._soft_delete_rule(rule, utc_now())
+            self._touch(self._settings(session, agent_id))
+            LOGGER.info("Zone rule deleted | zone_id=%s | rule_id=%s", zone.id, rule.id)
+
+    # --- общее --------------------------------------------------------------
+
+    def _replace_rules(self, session: Session, zone: Zone, raw_rules: list[Any], now: datetime) -> None:
+        current = {rule.id: rule for rule in self._rules(session, zone.id)}
+        kept: set[str] = set()
+        plan: list[tuple[ZoneRule | None, dict[str, Any]]] = []
+        for item in raw_rules:
+            values = self._rule_values(item)
+            rule_id = item.get("rule_id")
+            if rule_id is None:
+                plan.append((None, values))
+                continue
+            rule = current.get(str(rule_id))
+            if rule is None or rule.id in kept:
+                raise ServiceError(422, "invalid_zone_rule", f"rule_id {rule_id} is not a condition of this zone")
+            kept.add(rule.id)
+            plan.append((rule, values))
+        for rule_id, rule in current.items():
+            if rule_id not in kept:
+                self._soft_delete_rule(rule, now)
+        for rule, values in plan:
+            if rule is None:
+                session.add(self._new_rule(zone.id, values, now))
+            elif any(getattr(rule, name) != value for name, value in values.items()):
+                self._apply_rule_values(rule, values, now)
+
+    @staticmethod
+    def _raw_rules(value: Any) -> list[Any]:
+        if not isinstance(value, list) or len(value) > MAX_RULES_PER_ZONE:
+            raise ServiceError(422, "invalid_zone_rule", f"rules must be a list of at most {MAX_RULES_PER_ZONE} conditions")
+        return value
+
+    @staticmethod
+    def _new_rule(zone_id: str, values: dict[str, Any], now: datetime) -> ZoneRule:
+        return ZoneRule(id=str(uuid4()), zone_id=zone_id, version=1, state_json=None, created_at=now, updated_at=now, deleted_at=None, **values)
+
+    @staticmethod
+    def _apply_rule_values(rule: ZoneRule, values: dict[str, Any], now: datetime) -> None:
+        for name, value in values.items():
+            setattr(rule, name, value)
+        # Изменённое условие проверяется с чистого листа.
+        rule.state_json = None
+        rule.version, rule.updated_at = rule.version + 1, now
+
+    @staticmethod
+    def _soft_delete_rule(rule: ZoneRule, now: datetime) -> None:
+        rule.deleted_at, rule.updated_at, rule.version = now, now, rule.version + 1
+
+    @staticmethod
+    def _settings(session: Session, agent_id: str) -> ZoneSettings:
+        settings = session.get(ZoneSettings, agent_id, with_for_update=True)
+        if settings is None:
+            settings = ZoneSettings(agent_id=agent_id, timezone=None, zones_version=0, updated_at=utc_now())
+            session.add(settings)
+            session.flush()
+        return settings
+
+    @staticmethod
+    def _touch(settings: ZoneSettings) -> None:
+        settings.zones_version, settings.updated_at = settings.zones_version + 1, utc_now()
+
+    def _settings_json(self, settings: ZoneSettings) -> dict[str, Any]:
+        return {
+            "zones_version": settings.zones_version,
+            # Часовой пояс дома: по нему считаются часы во всех расписаниях.
+            "timezone": settings.timezone or self.zones.default_timezone,
+            "timezone_configured": settings.timezone is not None,
+        }
+
+    @staticmethod
+    def _household_agent(session: Session, mobile_id: str, agent_id: str) -> Agent:
+        agent = session.get(Agent, agent_id)
+        if agent is None or agent.household_id != _mobile_household(session, mobile_id):
+            raise ServiceError(404, "agent_not_found", "Agent was not found")
+        return agent
+
+    @staticmethod
+    def _zone(session: Session, agent_id: str, zone_id: str) -> Zone:
+        zone = session.get(Zone, zone_id)
+        if zone is None or zone.agent_id != agent_id or zone.deleted_at is not None:
+            raise ServiceError(404, "zone_not_found", "Zone was not found")
+        return zone
+
+    @staticmethod
+    def _rule(session: Session, zone_id: str, rule_id: str) -> ZoneRule:
+        rule = session.get(ZoneRule, rule_id)
+        if rule is None or rule.zone_id != zone_id or rule.deleted_at is not None:
+            raise ServiceError(404, "zone_rule_not_found", "Condition was not found")
+        return rule
+
+    @staticmethod
+    def _rules(session: Session, zone_id: str) -> list[ZoneRule]:
+        return list(session.scalars(
+            select(ZoneRule).where(ZoneRule.zone_id == zone_id, ZoneRule.deleted_at.is_(None)).order_by(ZoneRule.created_at)
+        ))
+
+    @staticmethod
+    def _require_version(body: dict[str, Any], current: int, code: str, message: str) -> None:
+        version = body.get("version")
+        if not isinstance(version, int) or isinstance(version, bool):
+            raise ServiceError(422, "invalid_zone", "version must be an integer")
+        if version != current:
+            raise ServiceError(409, code, message)
+
+    @staticmethod
+    def _zone_values(session: Session, agent_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Проверить место из тела запроса и вернуть значения колонок ``Zone``."""
+        def invalid(message: str) -> ServiceError:
+            return ServiceError(422, "invalid_zone", message)
+
+        name = body.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_ZONE_NAME_LENGTH:
+            raise invalid(f"name must be 1-{MAX_ZONE_NAME_LENGTH} characters")
+        try:
+            template = ZoneTemplate(str(body.get("template", ZoneTemplate.CUSTOM)))
+        except ValueError as error:
+            raise invalid("template is not supported") from error
+        raw_polygon = body.get("polygon")
+        if not isinstance(raw_polygon, list) or not all(
+            isinstance(point, list) and len(point) == 2 and all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in point)
+            for point in raw_polygon
+        ):
+            raise invalid("polygon must be a list of [x, y] pairs")
+        polygon = [(float(x), float(y)) for x, y in raw_polygon]
+        if (error := polygon_error(polygon)) is not None:
+            raise invalid(error)
+        reference_media_id = None
+        if body.get("reference_frame_id") is not None:
+            frame = session.get(CapturedFrame, parse_uuid(body["reference_frame_id"], "reference_frame_id"))
+            if frame is None or frame.agent_id != agent_id:
+                raise invalid("reference_frame_id is not a frame of this agent")
+            reference_media_id = frame.media_id
+        return {
+            "name": name.strip(),
+            "template": template.value,
+            "polygon_json": [[round(x, 6), round(y, 6)] for x, y in polygon],
+            "reference_media_id": reference_media_id,
+        }
+
+    @staticmethod
+    def _rule_values(body: Any) -> dict[str, Any]:
+        """Проверить условие из тела запроса и вернуть значения колонок ``ZoneRule``.
+
+        Часовой пояс в ``schedule`` не хранится: часы считаются по часам дома
+        (``zone_settings.timezone``), поэтому присланный клиентом пояс
+        игнорируется.
+        """
+        def invalid(message: str) -> ServiceError:
+            return ServiceError(422, "invalid_zone_rule", message)
+
+        if not isinstance(body, dict):
+            raise invalid("condition must be an object")
+        trigger = body.get("trigger")
+        if not isinstance(trigger, dict):
+            raise invalid("trigger must be an object")
+        try:
+            trigger_type = ZoneTriggerType(str(trigger.get("type")))
+        except ValueError as error:
+            raise invalid("trigger.type must be instant, dwell, absence, missed_window or no_visit") from error
+        seconds = trigger.get("seconds")
+        is_int = isinstance(seconds, int) and not isinstance(seconds, bool)
+        if trigger_type in (ZoneTriggerType.INSTANT, ZoneTriggerType.MISSED_WINDOW):
+            if seconds is not None:
+                raise invalid(f"trigger.seconds is not used for {trigger_type.value} conditions")
+        elif trigger_type is ZoneTriggerType.NO_VISIT:
+            low, high = ZONE_NO_VISIT_DAYS_RANGE
+            if not is_int or seconds % DAY_SECONDS or not low <= seconds // DAY_SECONDS <= high:
+                raise invalid(f"trigger.seconds must be a whole number of days from {low} to {high} (multiple of {DAY_SECONDS})")
+        else:
+            low, high = ZONE_TRIGGER_SECONDS_RANGE
+            if not is_int or not low <= seconds <= high:
+                raise invalid(f"trigger.seconds must be an integer from {low} to {high}")
+        try:
+            schedule = parse_schedule(body.get("schedule"), "UTC")
+        except ValueError as error:
+            raise invalid(str(error)) from error
+        if trigger_type is ZoneTriggerType.MISSED_WINDOW and schedule is None:
+            raise invalid("missed_window conditions require a schedule")
+        if trigger_type is ZoneTriggerType.NO_VISIT and schedule is not None:
+            raise invalid("no_visit conditions do not use a schedule")
+        return {
+            "trigger_type": trigger_type.value,
+            "trigger_seconds": seconds,
+            "schedule_json": schedule.as_stored_json() if schedule else None,
+        }
+
+    @staticmethod
+    def _rule_json(rule: ZoneRule) -> dict[str, Any]:
+        trigger: dict[str, Any] = {"type": rule.trigger_type}
+        if rule.trigger_seconds is not None:
+            trigger["seconds"] = rule.trigger_seconds
+        return {
+            "rule_id": rule.id,
+            "trigger": trigger,
+            "schedule": rule.schedule_json,
+            "version": rule.version,
+            "created_at": utc_iso(rule.created_at),
+            "updated_at": utc_iso(rule.updated_at),
+        }
+
+    @classmethod
+    def _zone_json(cls, zone: Zone, rules: list[ZoneRule]) -> dict[str, Any]:
+        return {
+            "zone_id": zone.id,
+            "agent_id": zone.agent_id,
+            "camera_id": zone.camera_id,
+            "name": zone.name,
+            "template": zone.template,
+            "polygon": zone.polygon_json,
+            "reference_media_id": zone.reference_media_id,
+            "last_visit_at": utc_iso(zone.last_visit_at) if zone.last_visit_at else None,
+            "version": zone.version,
+            "rules": [cls._rule_json(rule) for rule in rules if rule.deleted_at is None],
+            "created_at": utc_iso(zone.created_at),
+            "updated_at": utc_iso(zone.updated_at),
+        }
 
 
 class MlJobQueue(Protocol):

@@ -21,6 +21,7 @@ from terentiy_server.application.services import (
     IdentityService,
     MobileReadService,
     ServiceError,
+    ZoneService,
     parse_multipart_metadata,
 )
 
@@ -59,6 +60,7 @@ def create_http_app(
     agents: AgentService,
     mobile: MobileReadService,
     database_ready: Callable[[], bool],
+    zones: ZoneService | None = None,
 ) -> FastAPI:
     """Собрать HTTP-приложение из уже созданных сервисов.
 
@@ -66,7 +68,8 @@ def create_http_app(
     адаптер не создаёт engine, storage или модели сам и одинаково работает под
     Uvicorn, тестовым ASGI-клиентом и другим ASGI-host.
     """
-    app = FastAPI(title="Terentiy Server API", version="1.0.0")
+    app = FastAPI(title="Terentiy Server API", version="1.1.0")
+    zones = zones or ZoneService(mobile.sessions, mobile.http)
     bearer = HTTPBearer(auto_error=False)
 
     @app.exception_handler(ServiceError)
@@ -202,9 +205,50 @@ def create_http_app(
     @app.get("/api/v1/events")
     def list_events(
         agent_id: str | None = None,
+        event_type: str | None = None,
         mobile_id: str = Depends(mobile_principal),
     ) -> dict[str, list[dict[str, Any]]]:
-        return mobile.list_fall_events(mobile_id, agent_id)
+        return mobile.list_events(mobile_id, agent_id, event_type)
+
+    @app.get("/api/v1/agents/{agent_id}/current-frame")
+    def current_frame(agent_id: str, mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.current_frame(mobile_id, agent_id)
+
+    @app.put("/api/v1/agents/{agent_id}/zone-settings")
+    def update_zone_settings(agent_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.update_settings(mobile_id, agent_id, body)
+
+    @app.get("/api/v1/agents/{agent_id}/zones")
+    def list_zones(agent_id: str, mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.list_zones(mobile_id, agent_id)
+
+    @app.post("/api/v1/agents/{agent_id}/zones", status_code=201)
+    def create_zone(agent_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        # Тело проверяет ZoneService: те же правила применяются к PUT, а
+        # сообщения об ошибке называют поле контракта.
+        return zones.create_zone(mobile_id, agent_id, body)
+
+    @app.put("/api/v1/agents/{agent_id}/zones/{zone_id}")
+    def update_zone(agent_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.update_zone(mobile_id, agent_id, zone_id, body)
+
+    @app.delete("/api/v1/agents/{agent_id}/zones/{zone_id}", status_code=204)
+    def delete_zone(agent_id: str, zone_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:
+        zones.delete_zone(mobile_id, agent_id, zone_id)
+        return Response(status_code=204)
+
+    @app.post("/api/v1/agents/{agent_id}/zones/{zone_id}/rules", status_code=201)
+    def create_zone_rule(agent_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.create_rule(mobile_id, agent_id, zone_id, body)
+
+    @app.put("/api/v1/agents/{agent_id}/zones/{zone_id}/rules/{rule_id}")
+    def update_zone_rule(agent_id: str, zone_id: str, rule_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.update_rule(mobile_id, agent_id, zone_id, rule_id, body)
+
+    @app.delete("/api/v1/agents/{agent_id}/zones/{zone_id}/rules/{rule_id}", status_code=204)
+    def delete_zone_rule(agent_id: str, zone_id: str, rule_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:
+        zones.delete_rule(mobile_id, agent_id, zone_id, rule_id)
+        return Response(status_code=204)
 
     @app.get("/api/v1/media/{media_id}")
     def get_media(

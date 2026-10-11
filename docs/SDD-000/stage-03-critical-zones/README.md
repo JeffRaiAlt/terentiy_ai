@@ -60,8 +60,10 @@ Stage 03 позволяет близкому разметить на кадре 
 | Геометрия, точка опоры, автомат | `server/src/terentiy_server/ml/zones.py` |
 | Вызов в анализе кадра | `ServerFrameAnalyzer.analyze()` → `analysis_json["zones"]` |
 | Передача зон worker-у и создание событий | `PostgresMlJobQueue.claim_next()` / `complete()` |
+| API зон и текущего кадра | `ZoneService`, `application/api.py` |
 | Таблицы | `zones` (места), `zone_rules` (условия), `zone_settings` (часовой пояс дома), `zone_events`, миграция `0003_critical_zones` |
 | Пороги и хранение | `[ml.zones]` и `[zones]` в `server.toml` |
+| Контракт | `contracts/openapi/mobile-server.openapi.yaml` 1.1.0 |
 
 ## 5. Границы Stage 03
 
@@ -85,4 +87,6 @@ Stage 03 позволяет близкому разметить на кадре 
 | Документ | Содержание |
 |---|---|
 | [stage-03-specification.md](stage-03-specification.md) | Модель зоны, определение присутствия, временная логика, место вычисления, проверки. |
+| [stage-03-mobile.md](stage-03-mobile.md) | Экраны разметки, тексты, реализация на Compose. |
 | [stage-03-ml-evaluation.md](stage-03-ml-evaluation.md) | Эксперимент по выбору точки опоры и метрики. |
+| [contracts/zones-api.md](contracts/zones-api.md) | HTTP-операции зон и формат zone-событий. |

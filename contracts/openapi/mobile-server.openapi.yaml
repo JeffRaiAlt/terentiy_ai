@@ -1,12 +1,12 @@
 openapi: 3.1.0
 info:
   title: Terentiy Mobile Server API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     HTTP contract for a Terentiy mobile application and the server.
 
     It deliberately contains only mobile-facing endpoints: device activation and
-    login, agent health, fall events, and evidence downloads. Agent-to-server
+    login, agent health, critical zones, the event feed, and evidence downloads. Agent-to-server
     endpoints are documented separately in `terentiy-api.openapi.yaml`.
 servers:
   - url: http://127.0.0.1:8080
@@ -18,8 +18,10 @@ tags:
     description: Mobile device activation and authentication.
   - name: Agents
     description: Edge-agent health visible to the mobile household.
+  - name: Zones
+    description: Critical zones drawn by the user on the camera frame.
   - name: Events
-    description: Confirmed falls and their evidence.
+    description: Confirmed falls, zone events and their evidence.
 paths:
   /health:
     get:
@@ -129,27 +131,331 @@ paths:
         '401':
           $ref: '#/components/responses/ServiceError'
 
+  /api/v1/agents/{agent_id}/current-frame:
+    get:
+      tags: [Zones]
+      summary: Latest camera frame for drawing zones
+      description: |
+        Returns the last JPEG frame the agent uploaded. The image itself is
+        downloaded through `/api/v1/media/{media_id}`. When no frame was received
+        within the server's agent offline timeout, the camera is reported as
+        unavailable.
+      operationId: getCurrentFrame
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Latest frame metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CurrentFrame'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          description: |
+            `agent_not_found` for an agent outside the household or
+            `camera_unavailable` when there is no recent frame.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/agents/{agent_id}/zone-settings:
+    put:
+      tags: [Zones]
+      summary: Set the home time zone of an agent
+      description: |
+        Hours in all condition schedules of the agent are counted by this
+        time zone, whoever configures them and wherever their phone is. Until
+        it is set, the server default (`zones.default_timezone`) is used.
+      operationId: updateZoneSettings
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [timezone]
+              properties:
+                timezone:
+                  type: string
+                  example: Europe/Moscow
+                  description: IANA time zone.
+      responses:
+        '200':
+          description: Current settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneSettings'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+        '422':
+          description: '`invalid_zone_settings`: not an IANA time zone.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/agents/{agent_id}/zones:
+    get:
+      tags: [Zones]
+      summary: List critical zones of an agent
+      operationId: listZones
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      responses:
+        '200':
+          description: Zones that are not deleted, in creation order.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneList'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+    post:
+      tags: [Zones]
+      summary: Create a critical zone
+      description: |
+        Creates a place on the camera frame and, optionally, its alert
+        conditions in one call. A zone without conditions is valid: conditions
+        can be added later. An agent can have at most 10 zones, a zone at most
+        5 conditions.
+      operationId: createZone
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZoneRequest'
+      responses:
+        '201':
+          description: Zone created with `version = 1`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+        '422':
+          description: |
+            `invalid_zone` when a place field violates the rules below,
+            `invalid_zone_rule` when a condition does, or
+            `zone_limit_reached` when the agent already has 10 zones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/agents/{agent_id}/zones/{zone_id}:
+    put:
+      tags: [Zones]
+      summary: Change a critical zone
+      description: |
+        Changes the name, template, polygon and reference frame. Requires the
+        current `version`; a successful update increments it. When
+        `reference_frame_id` is omitted the stored reference frame is kept.
+
+        Without `rules` the conditions are not affected. With `rules` the
+        list of conditions is replaced in the same transaction: an item with
+        `rule_id` keeps that condition (and changes it if it differs), an item
+        without `rule_id` creates a condition, and conditions not listed are
+        deleted. Either everything is saved or nothing is.
+      operationId: updateZone
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/ZoneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZonePlaceUpdate'
+      responses:
+        '200':
+          description: Updated zone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+        '409':
+          description: '`zone_version_conflict`: reload the zone list and retry.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ServiceError'
+    delete:
+      tags: [Zones]
+      summary: Delete a critical zone
+      description: |
+        Deletes the place together with its conditions. Past events remain in
+        the feed with their snapshot.
+      operationId: deleteZone
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/ZoneId'
+      responses:
+        '204':
+          description: Zone deleted.
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+
+  /api/v1/agents/{agent_id}/zones/{zone_id}/rules:
+    post:
+      tags: [Zones]
+      summary: Add a condition to an existing zone
+      operationId: createZoneRule
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/ZoneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZoneRuleRequest'
+      responses:
+        '201':
+          description: Condition created with `version = 1`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneRule'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+        '422':
+          description: '`invalid_zone_rule` or `zone_rule_limit_reached` (5 conditions per zone).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/agents/{agent_id}/zones/{zone_id}/rules/{rule_id}:
+    put:
+      tags: [Zones]
+      summary: Replace a condition
+      description: Requires the current `version` of the condition.
+      operationId: updateZoneRule
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/ZoneId'
+        - $ref: '#/components/parameters/RuleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/ZoneRuleRequest'
+                - type: object
+                  required: [version]
+                  properties:
+                    version:
+                      type: integer
+      responses:
+        '200':
+          description: Updated condition.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneRule'
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+        '409':
+          description: '`zone_rule_version_conflict`: reload the zone list and retry.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          $ref: '#/components/responses/ServiceError'
+    delete:
+      tags: [Zones]
+      summary: Delete a condition
+      operationId: deleteZoneRule
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/ZoneId'
+        - $ref: '#/components/parameters/RuleId'
+      responses:
+        '204':
+          description: Condition deleted.
+        '401':
+          $ref: '#/components/responses/ServiceError'
+        '404':
+          $ref: '#/components/responses/ServiceError'
+
   /api/v1/events:
     get:
       tags: [Events]
-      summary: List confirmed fall events
+      summary: List confirmed events
       description: |
-        Returns only complete events from the authenticated mobile device's
-        household, ordered from newest to oldest. Each event has downloadable
-        JPEG frame and MP4 clip evidence.
-      operationId: listFallEvents
+        Returns falls and critical zone events from the authenticated mobile
+        device's household, ordered from newest to oldest. A fall is listed only
+        once its MP4 clip is available. A zone event always has a JPEG frame and
+        its `clip_media_id` is `null`.
+      operationId: listEvents
       security:
         - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/AgentIdFilter'
+        - name: event_type
+          in: query
+          required: false
+          description: Return events of one type only.
+          schema:
+            $ref: '#/components/schemas/EventType'
       responses:
         '200':
-          description: Confirmed fall events visible to the mobile device.
+          description: Events visible to the mobile device.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/FallEventList'
+                $ref: '#/components/schemas/EventList'
         '401':
+          $ref: '#/components/responses/ServiceError'
+        '422':
           $ref: '#/components/responses/ServiceError'
 
   /api/v1/media/{media_id}:
@@ -159,7 +465,8 @@ paths:
       description: |
         Downloads JPEG frame or MP4 clip evidence when it belongs to the
         authenticated mobile device's household. Use `clip_media_id` from a
-        fall event to download its clip.
+        fall event to download its clip, or `media_id` from the current frame
+        to show the camera view while drawing a zone.
       operationId: downloadMedia
       security:
         - bearerAuth: []
@@ -196,6 +503,27 @@ components:
       in: query
       required: false
       description: Return events for one agent only.
+      schema:
+        type: string
+        format: uuid
+    AgentId:
+      name: agent_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ZoneId:
+      name: zone_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RuleId:
+      name: rule_id
+      in: path
+      required: true
       schema:
         type: string
         format: uuid
@@ -344,26 +672,324 @@ components:
             True only when the last heartbeat reports `agent_online = true` and
             it is still fresh according to the server's offline timeout.
 
-    FallEventList:
+    CurrentFrame:
+      type: object
+      required: [frame_id, media_id, captured_at, width, height]
+      properties:
+        frame_id:
+          type: string
+          format: uuid
+          description: Pass as `reference_frame_id` when saving a zone drawn on this frame.
+        media_id:
+          type: string
+          format: uuid
+        captured_at:
+          type: string
+          format: date-time
+        width:
+          type: integer
+        height:
+          type: integer
+
+    ZonePolygon:
+      type: array
+      description: |
+        Vertices in drawing order, as fractions of frame width and height.
+        3–12 vertices within [0, 1], edges must not intersect, area at least
+        0.5 % of the frame.
+      minItems: 3
+      maxItems: 12
+      items:
+        type: array
+        minItems: 2
+        maxItems: 2
+        items:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    ZoneTrigger:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [instant, dwell, absence, missed_window, no_visit]
+          description: |
+            `instant` — event when a person enters the zone;
+            `dwell` — person stays in the zone longer than `seconds`;
+            `absence` — person left the zone and did not return within `seconds`;
+            `missed_window` — nobody visited the zone during a schedule window
+            (a visit is a continuous stay of at least 20 seconds);
+            `no_visit` — nobody visited the zone for `seconds` (whole days).
+        seconds:
+          type: integer
+          minimum: 10
+          maximum: 2592000
+          description: |
+            `dwell`, `absence`: 10–14400 (up to 4 hours).
+            `no_visit`: whole days, 86400–2592000 (1–30 days).
+            Absent for `instant` and `missed_window`.
+
+    ZoneSchedule:
+      type: [object, 'null']
+      description: |
+        When the condition works. `null` — always (not allowed for
+        `missed_window`, required to be `null` for `no_visit`).
+        Without `from`/`to` the condition works the whole selected days.
+        The interval may cross midnight; then the day of week is the day the
+        interval starts. For `missed_window` every interval is one window.
+        Hours are counted by the home time zone of the agent
+        (`zone-settings`); a `timezone` sent by the client is ignored and is
+        not stored.
+      properties:
+        from:
+          type: string
+          example: '23:00'
+          description: 'HH:MM, set together with `to`.'
+        to:
+          type: string
+          example: '07:00'
+        days:
+          type: array
+          minItems: 1
+          maxItems: 7
+          uniqueItems: true
+          default: [1, 2, 3, 4, 5, 6, 7]
+          description: ISO weekdays, 1 — Monday … 7 — Sunday.
+          items:
+            type: integer
+            minimum: 1
+            maximum: 7
+
+    ZoneRuleRequest:
+      type: object
+      required: [trigger]
+      properties:
+        trigger:
+          $ref: '#/components/schemas/ZoneTrigger'
+        schedule:
+          $ref: '#/components/schemas/ZoneSchedule'
+
+    ZoneRule:
+      type: object
+      description: One alert condition of a zone. A zone may have several.
+      required: [rule_id, trigger, schedule, version, created_at, updated_at]
+      properties:
+        rule_id:
+          type: string
+          format: uuid
+        trigger:
+          $ref: '#/components/schemas/ZoneTrigger'
+        schedule:
+          $ref: '#/components/schemas/ZoneSchedule'
+        version:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ZoneRequest:
+      type: object
+      required: [name, polygon]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 40
+        template:
+          type: string
+          enum: [window, door, stove, bathroom, bed, custom]
+          default: custom
+        polygon:
+          $ref: '#/components/schemas/ZonePolygon'
+        reference_frame_id:
+          type: [string, 'null']
+          format: uuid
+          description: Frame from `current-frame` on which the zone was drawn.
+        rules:
+          type: array
+          maxItems: 5
+          default: []
+          description: Conditions created together with the zone.
+          items:
+            $ref: '#/components/schemas/ZoneRuleRequest'
+
+    ZonePlaceUpdate:
+      type: object
+      required: [name, polygon, version]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 40
+        template:
+          type: string
+          enum: [window, door, stove, bathroom, bed, custom]
+          default: custom
+        polygon:
+          $ref: '#/components/schemas/ZonePolygon'
+        reference_frame_id:
+          type: [string, 'null']
+          format: uuid
+        version:
+          type: integer
+          description: Version of the zone the client is editing.
+        rules:
+          type: [array, 'null']
+          maxItems: 5
+          description: Full list of conditions after the change; omit to keep conditions as they are.
+          items:
+            allOf:
+              - $ref: '#/components/schemas/ZoneRuleRequest'
+              - type: object
+                properties:
+                  rule_id:
+                    type: string
+                    format: uuid
+                    description: Existing condition to keep; omit for a new one.
+
+    ZoneSettings:
+      type: object
+      required: [zones_version, timezone, timezone_configured]
+      properties:
+        zones_version:
+          type: integer
+          description: Grows with every change of the agent's zones, conditions and settings.
+        timezone:
+          type: string
+          example: Europe/Moscow
+          description: Home time zone used for schedule hours.
+        timezone_configured:
+          type: boolean
+          description: false — the server default is used because the time zone was never set.
+
+    Zone:
+      type: object
+      description: A place on the camera frame with its alert conditions.
+      required: [zone_id, agent_id, camera_id, name, template, polygon, reference_media_id, last_visit_at, version, rules, created_at, updated_at]
+      properties:
+        zone_id:
+          type: string
+          format: uuid
+        agent_id:
+          type: string
+          format: uuid
+        camera_id:
+          type: string
+          description: Camera of the agent at the time the zone was created.
+        name:
+          type: string
+        template:
+          type: string
+        polygon:
+          $ref: '#/components/schemas/ZonePolygon'
+        reference_media_id:
+          type: [string, 'null']
+          format: uuid
+          description: JPEG on which the zone was drawn; compare it with the current frame.
+        last_visit_at:
+          type: [string, 'null']
+          format: date-time
+          description: Start of the last visit (a stay of at least 20 seconds).
+        version:
+          type: integer
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/ZoneRule'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    ZoneList:
+      type: object
+      required: [zones_version, timezone, timezone_configured, items]
+      properties:
+        zones_version:
+          type: integer
+          description: Grows with every change of the agent's zones, conditions and settings.
+        timezone:
+          type: string
+          description: Home time zone used for schedule hours.
+        timezone_configured:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Zone'
+
+    EventType:
+      type: string
+      enum: [possible_fall, zone_entered, zone_dwell, zone_absence, zone_missed_window, zone_no_visit, zone_unverified]
+      description: |
+        `zone_unverified` — a `missed_window` or `no_visit` check could not be
+        made because the camera sent no frames for a noticeable part of the period.
+
+    EventList:
       type: object
       required: [items]
       properties:
         items:
           type: array
           items:
-            $ref: '#/components/schemas/FallEvent'
+            $ref: '#/components/schemas/Event'
 
-    FallEvent:
+    EventZone:
+      type: object
+      description: Snapshot of the zone at the moment of the event.
+      required: [zone_id, rule_id, name, polygon, trigger, schedule, occupied_since, left_at, period_start, period_end]
+      properties:
+        zone_id:
+          type: string
+          format: uuid
+        rule_id:
+          type: string
+          format: uuid
+          description: Condition that produced the event.
+        name:
+          type: string
+        polygon:
+          $ref: '#/components/schemas/ZonePolygon'
+        trigger:
+          $ref: '#/components/schemas/ZoneTrigger'
+        schedule:
+          $ref: '#/components/schemas/ZoneSchedule'
+        occupied_since:
+          type: [string, 'null']
+          format: date-time
+          description: Start of the stay for `zone_entered` and `zone_dwell`.
+        left_at:
+          type: [string, 'null']
+          format: date-time
+          description: Moment the person left the zone for `zone_absence`.
+        period_start:
+          type: [string, 'null']
+          format: date-time
+          description: Checked period for `zone_missed_window`, `zone_no_visit` and `zone_unverified`.
+        period_end:
+          type: [string, 'null']
+          format: date-time
+
+    Event:
       type: object
       required:
         - id
         - agent_id
+        - event_type
         - frame_id
         - frame_media_id
         - captured_at
         - status
         - analysis
         - clip_media_id
+        - zone
         - created_at
       properties:
         id:
@@ -372,28 +998,36 @@ components:
         agent_id:
           type: string
           format: uuid
+        event_type:
+          $ref: '#/components/schemas/EventType'
         frame_id:
-          type: string
+          type: [string, 'null']
           format: uuid
+          description: '`null` only for a zone event whose frame has been removed.'
         frame_media_id:
-          type: string
+          type: [string, 'null']
           format: uuid
-          description: JPEG frame identifier for immediate display or download.
+          description: JPEG frame identifier for immediate display or download; `null` as for `frame_id`.
         captured_at:
           type: string
           format: date-time
-          description: Timestamp of the frame that produced the confirmed fall.
+          description: Timestamp of the frame that produced the event.
         status:
           type: string
           enum: [confirmed]
         analysis:
           type: object
           additionalProperties: true
-          description: ML and fall-rule result recorded by the server.
+          description: Technical analysis recorded by the server; not for display.
         clip_media_id:
-          type: string
+          type: [string, 'null']
           format: uuid
-          description: MP4 clip identifier, always available for listed events.
+          description: MP4 clip of a fall; `null` for zone events.
+        zone:
+          oneOf:
+            - $ref: '#/components/schemas/EventZone'
+            - type: 'null'
+          description: Zone snapshot for zone events, `null` for falls.
         created_at:
           type: string
           format: date-time
