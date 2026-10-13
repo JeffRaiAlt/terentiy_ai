@@ -206,6 +206,14 @@ def create_http_app(
     ) -> dict[str, list[dict[str, Any]]]:
         return mobile.list_fall_events(mobile_id, agent_id)
 
+    @app.get("/api/v1/agents/{agent_id}/cameras/{camera_id}/current-frame")
+    def current_frame(
+        agent_id: str,
+        camera_id: str,
+        mobile_id: str = Depends(mobile_principal),
+    ) -> dict[str, Any]:
+        return mobile.current_frame(mobile_id, agent_id, camera_id)
+
     @app.get("/api/v1/media/{media_id}")
     def get_media(
         media_id: str,
