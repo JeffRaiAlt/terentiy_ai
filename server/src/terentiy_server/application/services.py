@@ -380,6 +380,34 @@ class MobileReadService:
             try: return self.storage.read(asset.storage_key), asset.content_type
             except FileNotFoundError as error: raise ServiceError(404, "media_not_found", "Media file is unavailable") from error
 
+    def current_frame(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, Any]:
+        """Последний принятый кадр камеры для разметки зоны (mobile-server 2.0.0-draft).
+
+        Кадр отдаётся, только если он не старше порога «агент на связи»: иначе
+        пользователь рисовал бы зону по устаревшей картинке. JPEG скачивается
+        через ``/api/v1/media/{media_id}``.
+        """
+        with self.sessions() as session:
+            agent = session.get(Agent, agent_id)
+            if agent is None or agent.household_id != _mobile_household(session, mobile_id) or agent.camera_id != camera_id:
+                raise ServiceError(404, "agent_not_found", "Agent or camera was not found")
+            frame = session.scalar(
+                select(CapturedFrame)
+                .where(CapturedFrame.agent_id == agent_id, CapturedFrame.camera_id == camera_id)
+                .order_by(CapturedFrame.captured_at.desc())
+                .limit(1)
+            )
+            max_age = timedelta(seconds=self.http.agent_offline_after_seconds)
+            if frame is None or utc_now() - as_utc(frame.received_at or frame.captured_at) > max_age:
+                raise ServiceError(404, "camera_unavailable", "No recent frame from this camera")
+            return {
+                "frame_id": frame.id,
+                "media_id": frame.media_id,
+                "captured_at": utc_iso(frame.captured_at),
+                "width": frame.width,
+                "height": frame.height,
+            }
+
 
 class MlJobQueue(Protocol):
     """Стабильный контракт worker с durable очередью.
