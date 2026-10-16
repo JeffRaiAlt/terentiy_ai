@@ -22,10 +22,11 @@ from datetime import datetime, timedelta, timezone
 from time import perf_counter
 from typing import Any
 
-from terentiy_server.application.services import MlWorkItem, utc_iso
+from terentiy_server.application.common import utc_iso
+from terentiy_server.application.service_interfaces import MlDiagnosticService, MlWorkItem
 from terentiy_server.config.settings import MlConfig
 from terentiy_server.diagnostics.images import MlDebugImageWriter
-from terentiy_server.diagnostics.sink import MlDiagnosticSink, NullMlDiagnosticSink
+from terentiy_server.diagnostics.sink import NullMlDiagnosticSink
 from terentiy_server.domain.types import FallDecisionStatus
 from terentiy_server.ml.fall_rules import AngularVelocityFallRule, FallRuleConfig, HipDownwardSpeedFallRule
 from terentiy_server.ml.frame_report import FrameReport, FrameRuleEvaluator, TrackFrameReport
@@ -88,7 +89,7 @@ class ServerFrameAnalyzer:
     def __init__(
         self,
         config: MlConfig,
-        diagnostics: MlDiagnosticSink | None = None,
+        diagnostics: MlDiagnosticService | None = None,
         debug_images: MlDebugImageWriter | None = None,
     ) -> None:
         """Создать провайдеры и пустое состояние tracking.
@@ -704,6 +705,7 @@ class ServerFrameAnalyzer:
             confirmation_score = evaluated.confirmation_score
             confirmation_started_at = self._confirmation_started_at.get(candidate_key)
             confirmation_duration = 0.0
+            failed_gap = 0.0
             lying_position_result = next(
                 (result for result in confirmation_results if result.rule == "lying_position"), None,
             )
@@ -730,14 +732,40 @@ class ServerFrameAnalyzer:
                     (observation.captured_at - confirmation_started_at).total_seconds(),
                 )
             else:
-                self._confirmation_started_at.pop(candidate_key, None)
-                getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
-                confirmation_started_at = None
+                last_confirmation_at = getattr(self, "_confirmation_last_observed_at", {}).get(candidate_key)
+                failed_gap = (
+                    max(0.0, (observation.captured_at - last_confirmation_at).total_seconds())
+                    if confirmation_started_at is not None and last_confirmation_at is not None
+                    else None
+                )
+                # Короткая нестабильность keypoints не должна обнулять уже
+                # начатое подтверждение. Но при найденной оси тела её
+                # не-горизонтальный угол — это реальный отрицательный признак,
+                # а не потеря наблюдения, поэтому он сбрасывает таймер сразу.
+                pose_axis_missing = any(
+                    result.rule == "terminal_body_angle" and result.skip_reason == "no_body_axis"
+                    for result in confirmation_results
+                )
+                confirmation_gap_allowed = (
+                    failed_gap is not None
+                    and failed_gap <= self.rules.confirmation_max_failed_confirmation_gap_seconds
+                    and pose_axis_missing
+                )
+                if confirmation_gap_allowed:
+                    confirmation_duration = max(
+                        0.0,
+                        (observation.captured_at - confirmation_started_at).total_seconds(),
+                    )
+                else:
+                    self._confirmation_started_at.pop(candidate_key, None)
+                    getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
+                    confirmation_started_at = None
             confirmation_reset_reason = None
             if candidate_active and not confirmation_score_passed:
-                confirmation_reset_reason = (
-                    "lying_failed" if not lying_position_passed else "confirmation_score_below_threshold"
-                )
+                if confirmation_started_at is None:
+                    confirmation_reset_reason = (
+                        "lying_failed" if not lying_position_passed else "confirmation_score_below_threshold"
+                    )
             track_report = replace(
                 evaluated,
                 candidate_started_now=candidate_started_now,
@@ -750,6 +778,8 @@ class ServerFrameAnalyzer:
                 confirmation_duration_seconds=confirmation_duration,
                 confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
                 confirmation_reset_reason=confirmation_reset_reason,
+                confirmation_wait_reason=("temporary_confirmation_gap" if not confirmation_score_passed and confirmation_started_at is not None else None),
+                confirmation_missing_gap_seconds=(failed_gap or 0.0),
                 counterfactual_rule_results=counterfactual_results,
             )
 

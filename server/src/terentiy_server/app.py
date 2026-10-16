@@ -18,11 +18,17 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from terentiy_server.application.api import create_http_app
 from terentiy_server.application.installations import InstallationCodeRegistry
-from terentiy_server.application.services import AgentService, IdentityService, MlJobQueue, MobileReadService, PostgresMlJobQueue
+from terentiy_server.application.agents import SqlAlchemyAgentService
+from terentiy_server.application.identity import SqlAlchemyIdentityService
+from terentiy_server.application.mobile import SqlAlchemyMobileService
+from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
+from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
+from terentiy_server.application.service_interfaces import AgentService, IdentityService, MlQueueService, MobileService, ZoneService
 from terentiy_server.config.settings import ServerSettings, config_path_from_environment
 from terentiy_server.diagnostics.logging_setup import configure_logging
 from terentiy_server.persistence.database import check_database, create_database_engine, create_session_factory
 from terentiy_server.persistence.storage import FileSystemMediaStorage
+from terentiy_server.persistence.sqlalchemy_unit_of_work import SqlAlchemyUnitOfWork
 
 
 LOGGER = logging.getLogger(__name__)
@@ -53,21 +59,22 @@ def _build_infrastructure(
 
 def build_api_components(
     config_path: str | Path,
-) -> tuple[ServerSettings, Engine, IdentityService, AgentService, MobileReadService]:
+) -> tuple[ServerSettings, Engine, IdentityService, AgentService, MobileService, ZoneService]:
     """Собрать только сервисы HTTP-процесса; ML worker здесь не создаётся."""
     settings, engine, sessions, storage = _build_infrastructure(config_path, "SERVER")
-    identity = IdentityService(sessions, InstallationCodeRegistry.from_file(settings.installation_codes.path), settings.security)
-    return settings, engine, identity, AgentService(sessions, storage, settings.http), MobileReadService(sessions, storage, settings.http)
+    uows = lambda: SqlAlchemyUnitOfWork(sessions)
+    identity = SqlAlchemyIdentityService(uows, InstallationCodeRegistry.from_file(settings.installation_codes.path), settings.security)
+    return settings, engine, identity, SqlAlchemyAgentService(uows, storage, settings.http), SqlAlchemyMobileService(uows, storage, settings.http), SqlAlchemyZoneService(uows, settings.zones, settings.http)
 
 
-def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[ServerSettings, Engine, MlJobQueue]:
+def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[ServerSettings, Engine, MlQueueService]:
     """Собрать только durable queue для worker с его уникальным owner ID.
 
     ``worker_id`` записывается в lease: по нему очередь отличает владельца
     упорядоченного потока кадров агента от остальных worker-процессов.
     """
     settings, engine, sessions, storage = _build_infrastructure(config_path, "WORKER")
-    return settings, engine, PostgresMlJobQueue(sessions, storage, settings.worker, settings.clips, worker_id)
+    return settings, engine, SqlAlchemyMlQueueService(lambda: SqlAlchemyUnitOfWork(sessions), storage, settings.worker, settings.clips, worker_id, SqlAlchemyZoneFrameService(settings.zones))
 
 
 def create_app(config_path: str | Path | None = None) -> FastAPI:
@@ -77,8 +84,8 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     ``app.state`` хранит только инфраструктурные объекты для host/диагностики;
     endpoints получают сервисы через замыкание ``create_http_app``.
     """
-    settings, engine, identity, agents, mobile = build_api_components(config_path or config_path_from_environment())
-    app = create_http_app(identity, agents, mobile, lambda: check_database(identity.sessions))
+    settings, engine, identity, agents, mobile, zones = build_api_components(config_path or config_path_from_environment())
+    app = create_http_app(identity, agents, mobile, zones, lambda: check_database(create_session_factory(engine)))
     app.state.settings = settings
     app.state.engine = engine
 

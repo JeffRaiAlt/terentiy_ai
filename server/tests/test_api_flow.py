@@ -11,11 +11,16 @@ from sqlalchemy import create_engine, event
 
 from terentiy_server.application.api import create_http_app
 from terentiy_server.application.installations import Installation, InstallationCodeRegistry
-from terentiy_server.application.services import AgentService, IdentityService, MobileReadService, PostgresMlJobQueue
-from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig
+from terentiy_server.application.agents import SqlAlchemyAgentService
+from terentiy_server.application.identity import SqlAlchemyIdentityService
+from terentiy_server.application.mobile import SqlAlchemyMobileService
+from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
+from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
+from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig, ZoneBindingConfig
 from terentiy_server.persistence.database import create_session_factory
-from terentiy_server.persistence.models import Base, FallEvent
+from terentiy_server.persistence.entities import Base, FallEvent
 from terentiy_server.persistence.storage import FileSystemMediaStorage
+from terentiy_server.persistence.sqlalchemy_unit_of_work import SqlAlchemyUnitOfWork
 
 
 class ApiFlowTests(unittest.TestCase):
@@ -40,18 +45,22 @@ class ApiFlowTests(unittest.TestCase):
 
         Base.metadata.create_all(engine)
         sessions = create_session_factory(engine)
+        self.sessions = sessions
+        uows = lambda: SqlAlchemyUnitOfWork(sessions)
         storage = FileSystemMediaStorage(root / "media")
         http = HttpConfig("127.0.0.1", 8080, 8, 8, 30)
-        self.identity = IdentityService(
-            sessions,
+        self.identity = SqlAlchemyIdentityService(
+            uows,
             InstallationCodeRegistry({"INSTALL-TEST": Installation("house-1", "Test household")}),
             SecurityConfig("test-pepper"),
         )
-        self.agents = AgentService(sessions, storage, http)
-        self.mobile = MobileReadService(sessions, storage, http)
-        self.jobs = PostgresMlJobQueue(sessions, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker")
+        self.agents = SqlAlchemyAgentService(uows, storage, http)
+        self.mobile = SqlAlchemyMobileService(uows, storage, http)
+        self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1")
+        self.zones = SqlAlchemyZoneService(uows, self.zone_config, http)
+        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config))
         self.engine = engine
-        self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, lambda: True))
+        self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, self.zones, lambda: True))
 
     def tearDown(self) -> None:
         self.client.close()
@@ -201,8 +210,8 @@ class ApiFlowTests(unittest.TestCase):
             )
             self.assertEqual(202, response.status_code, response.text)
 
-        other_worker = PostgresMlJobQueue(
-            self.agents.sessions, self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker"
+        other_worker = SqlAlchemyMlQueueService(
+            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config)
         )
         first = self.jobs.claim_next()
         self.assertIsNotNone(first)
@@ -233,7 +242,7 @@ class ApiFlowTests(unittest.TestCase):
         )
         self.assertEqual(202, response.status_code, response.text)
         event_id = "00000000-0000-0000-0000-000000000202"
-        with self.jobs.sessions.begin() as session:
+        with self.sessions.begin() as session:
             session.add(FallEvent(
                 id=event_id, agent_id=agent["agent_id"], frame_id=frame_id,
                 captured_at=datetime.fromisoformat(captured_at.replace("Z", "+00:00")), status="confirmed",
@@ -246,3 +255,51 @@ class ApiFlowTests(unittest.TestCase):
         completed = self.jobs.complete(item, {"fall": {"detected": True}}, fall_detected=True)
         self.assertEqual(event_id, completed["event_id"])
         self.assertIsNone(completed["command_id"])
+
+    def test_mobile_zone_is_bound_only_after_server_pose_observations(self) -> None:
+        agent = self.client.post("/api/v1/agents/activate", json={
+            "installation_code": "INSTALL-TEST", "agent_name": "door", "camera_id": "door-camera", "software_version": "1",
+        }).json()
+        agent_headers = {"Authorization": f"Bearer {agent['device_token']}"}
+        mobile = self.client.post("/api/v1/mobile/activate", json={
+            "installation_code": "INSTALL-TEST", "device_id": "zone-phone", "pin": "123456",
+        }).json()
+        mobile_headers = {"Authorization": f"Bearer {mobile['access_token']}"}
+        base_time = datetime.now(timezone.utc)
+
+        def upload_and_analyze(number: int, captured_at: datetime, analysis: dict[str, object]) -> str:
+            frame_id = f"00000000-0000-0000-0000-0000000003{number:02d}"
+            response = self.client.post(
+                f"/api/v1/agents/{agent['agent_id']}/frames", headers=agent_headers,
+                data={"metadata": json.dumps({"frame_id": frame_id, "camera_id": "door-camera", "captured_at": captured_at.isoformat().replace("+00:00", "Z"), "width": 100, "height": 100})},
+                files={"image": ("frame.jpg", b"\xff\xd8minimal-jpeg", "image/jpeg")},
+            )
+            self.assertEqual(202, response.status_code, response.text)
+            item = self.jobs.claim_next(); self.assertIsNotNone(item)
+            assert item is not None
+            self.jobs.complete(item, analysis, fall_detected=False)
+            return frame_id
+
+        reference_frame_id = upload_and_analyze(1, base_time, {"people": []})
+        current = self.client.get(f"/api/v1/agents/{agent['agent_id']}/cameras/door-camera/current-frame", headers=mobile_headers)
+        self.assertEqual(reference_frame_id, current.json()["frame_id"])
+        created = self.client.post(
+            f"/api/v1/agents/{agent['agent_id']}/cameras/door-camera/zones", headers=mobile_headers,
+            json={"name": "Перед дверью", "polygon": [[0.2, 0.6], [0.8, 0.6], [0.8, 0.95], [0.2, 0.95]], "reference_frame_id": reference_frame_id},
+        )
+        self.assertEqual(201, created.status_code, created.text)
+        zone = created.json(); self.assertEqual("draft", zone["state"])
+        started = self.client.post(
+            f"/api/v1/agents/{agent['agent_id']}/cameras/door-camera/zones/{zone['zone_id']}/binding-sessions", headers=mobile_headers,
+            json={"zone_version": zone["version"]},
+        )
+        self.assertEqual(201, started.status_code, started.text)
+        session_id = started.json()["binding_session_id"]
+        pose = {"people": [{"bbox_xyxy": [35, 20, 65, 85]}], "poses": [{"track_id": 1, "bbox_xyxy": [35, 20, 65, 85], "keypoints": [{"name": "left_ankle", "x": 45, "y": 80, "confidence": 0.9}, {"name": "right_ankle", "x": 55, "y": 80, "confidence": 0.9}]}]}
+        upload_and_analyze(2, base_time + timedelta(seconds=1), pose)
+        upload_and_analyze(3, base_time + timedelta(seconds=2), pose)
+        result = self.client.get(f"/api/v1/agents/{agent['agent_id']}/cameras/door-camera/zones/{zone['zone_id']}/binding-sessions/{session_id}", headers=mobile_headers)
+        self.assertEqual(200, result.status_code, result.text)
+        self.assertEqual("bound", result.json()["state"])
+        self.assertEqual(2, result.json()["progress"]["accepted_observations"])
+        self.assertEqual("full", result.json()["progress"]["last_observation"]["quality"])

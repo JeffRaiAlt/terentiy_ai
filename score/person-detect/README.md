@@ -5,7 +5,7 @@
 и production worker, но не запускает pose, правила падения, БД, HTTP или
 создание событий.
 
-Если для клипа есть экспорт CVAT `data/annotations/cvat/V*/<clip_id>.xml`,
+Для каждого клипа обязателен raw-экспорт CVAT `../data/adl/annotations/<clip_id>.json`;
 отчёт дополнительно содержит `bbox_iou`. Эта метрика сопоставляет bbox
 детектора с bbox реального человека из CVAT: несовпадающая рамка на картине
 считается FP, а не найденный bbox реального человека — FN. При отсутствии XML
@@ -23,9 +23,10 @@
 - `config/V*/score.toml` — сценарий evaluator: manifest, версия разметки и
   каталог результатов.
 - `config/V*/h*.txt` — тестовый набор: один `clip_id` на строку.
-- `data/manifest.csv` — соответствие `clip_id`, MP4, исходных FPS и числа кадров.
-- `data/annotations/presence/V*/` — ground truth presence.
-- `data/annotations/cvat/V*/` — необязательные экспорты CVAT for video 1.1.
+- `../data/adl/manifest.csv` — соответствие `clip_id`, MP4, FPS и числа кадров.
+- `../data/adl/annotations/<clip_id>.json` — треки person; scorer сам получает из них presence.
+- `../data/adl/annotations/` — первичные XML CVAT for video 1.1.
+- `../data/adl/videos/` — исходные MP4.
 - `runs/` — производные результаты запусков; в Git не добавляются.
 
 Все текстовые файлы должны быть в UTF-8. Результаты run не коммитятся; в
@@ -66,7 +67,8 @@ Runner сверяет FPS с container metadata и `n_frames` с фактиче�
 
 ## Запуск
 
-Заполняются manifest, presence-разметка и список клипов, затем из корня
+После запуска `py -3 score\build_annotations.py` и заполнения сценарных полей
+manifest запускайте из корня
 репозитория запускается:
 
 ```bat

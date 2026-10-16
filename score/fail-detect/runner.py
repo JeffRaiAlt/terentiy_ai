@@ -19,7 +19,7 @@ SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 REPOSITORY_DIRECTORY = SCRIPT_DIRECTORY.parent.parent
 sys.path.insert(0, str(REPOSITORY_DIRECTORY / "server" / "src"))
 
-from terentiy_server.application.services import MlWorkItem  # noqa: E402
+from terentiy_server.application.service_interfaces import MlWorkItem  # noqa: E402
 from terentiy_server.config.settings import ServerSettings  # noqa: E402
 from terentiy_server.ml.analyzer import ServerFrameAnalyzer  # noqa: E402
 
@@ -82,31 +82,38 @@ def load_manifest(path: Path) -> dict[str, dict[str, str]]:
     return result
 
 
+def index_videos(directory: Path) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for path in directory.rglob("*.mp4"):
+        if path.stem in result:
+            raise ValueError(f"Duplicate clip_id={path.stem!r} in video tree: {result[path.stem]} and {path}")
+        result[path.stem] = path
+    return result
+
+
 def load_annotations(path: Path) -> dict[str, dict[str, Any]]:
-    with path.open("r", encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    required = {"clip_id", "has_fall", "touch_floor_frame", "comment"}
-    if not rows or not required.issubset(rows[0]):
-        raise ValueError(f"Annotations must have header: {','.join(sorted(required))}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    clips = payload.get("clips") if isinstance(payload, dict) else None
+    if not isinstance(clips, dict):
+        raise ValueError(f"Events JSON must contain object 'clips': {path}")
     result: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        clip_id = str(row.get("clip_id", "")).strip()
-        value = str(row.get("has_fall", "")).strip().lower()
-        if not clip_id or clip_id in result or value not in BOOLEAN_VALUES:
-            raise ValueError(f"Invalid annotation row for clip_id={clip_id!r}; has_fall must be true/false")
-        frame_text = str(row.get("touch_floor_frame", "")).strip()
-        if BOOLEAN_VALUES[value]:
-            try:
-                frame = int(frame_text)
-                if frame < 0:
-                    raise ValueError
-            except ValueError as error:
-                raise ValueError(f"Positive clip {clip_id} needs non-negative touch_floor_frame") from error
-        elif frame_text:
-            raise ValueError(f"Negative clip {clip_id} must have empty touch_floor_frame")
-        else:
-            frame = None
-        result[clip_id] = {"has_fall": BOOLEAN_VALUES[value], "touch_floor_frame": frame, "comment": row.get("comment", "")}
+    for clip_id, clip_events in clips.items():
+        actions = clip_events.get("actions") if isinstance(clip_events, dict) else None
+        if not isinstance(clip_id, str) or not isinstance(actions, list):
+            raise ValueError(f"Invalid clip event entry: {clip_id!r}")
+        falls = [item for item in actions if isinstance(item, dict) and item.get("action") == "fall"]
+        if len(falls) > 1:
+            raise ValueError(f"Only one fall per clip is supported by V1: {clip_id!r}")
+        if not falls:
+            continue
+        fall = falls[0]
+        try:
+            frame, fall_start_frame = int(fall["touch_floor_frame"]), int(fall["start_action_frame"])
+            if frame < 0 or fall_start_frame < 0 or fall_start_frame >= frame:
+                raise ValueError
+        except ValueError as error:
+            raise ValueError(f"Invalid fall frames for clip_id={clip_id}") from error
+        result[clip_id] = {"has_fall": True, "fall_start_frame": fall_start_frame, "touch_floor_frame": frame}
     return result
 
 
@@ -141,17 +148,38 @@ def main() -> int:
         raise ValueError("score.toml requires [evaluation] and [output]")
     if evaluation.get("frame_selection") != "every_source_frame":
         raise ValueError("Only every_source_frame evaluation is supported")
-    manifest_path = resolve_path(config_path, str(evaluation["manifest"]))
-    annotations_path = resolve_path(config_path, str(evaluation["annotations_file"]))
-    videos_directory = resolve_path(config_path, str(evaluation["videos_directory"]))
+    source_configs = evaluation.get("sources")
+    if not isinstance(source_configs, list) or not source_configs:
+        raise ValueError("evaluation.sources must contain at least one source")
+    manifest: dict[str, dict[str, str]] = {}
+    annotations: dict[str, dict[str, Any]] = {}
+    video_paths: dict[str, Path] = {}
+    for source in source_configs:
+        if not isinstance(source, dict):
+            raise ValueError("Each evaluation source must be a TOML table")
+        manifest_path = resolve_path(config_path, str(source["manifest"]))
+        actions_path = resolve_path(config_path, str(source["actions_file"]))
+        videos_directory = resolve_path(config_path, str(source["videos_directory"]))
+        for clip_id, row in load_manifest(manifest_path).items():
+            if clip_id in manifest:
+                raise ValueError(f"Duplicate clip_id in manifests: {clip_id}")
+            manifest[clip_id] = row
+        for clip_id, item in load_annotations(actions_path).items():
+            if clip_id in annotations:
+                raise ValueError(f"Duplicate fall annotation: {clip_id}")
+            annotations[clip_id] = item
+        for clip_id, path in index_videos(videos_directory).items():
+            if clip_id in video_paths:
+                raise ValueError(f"Duplicate clip_id in video sources: {clip_id}")
+            video_paths[clip_id] = path
     server_config_path = resolve_path(config_path, str(evaluation["server_config"]))
     runs_directory = resolve_path(config_path, str(output["runs_directory"]))
     maximum_delay_frames = int(evaluation["max_detection_delay_frames"])
     fps_tolerance = float(data.get("validation", {}).get("fps_tolerance", 0.001))
     if maximum_delay_frames < 0 or fps_tolerance < 0:
         raise ValueError("Delay frames and FPS tolerance must be non-negative")
-    clip_ids, manifest, annotations = load_clip_ids(clip_set_path), load_manifest(manifest_path), load_annotations(annotations_path)
-    missing = [item for item in clip_ids if item not in manifest or item not in annotations]
+    clip_ids = load_clip_ids(clip_set_path)
+    missing = [item for item in clip_ids if item not in manifest]
     if missing:
         raise ValueError(f"clip_id absent from manifest or annotations: {', '.join(missing)}")
 
@@ -169,10 +197,11 @@ def main() -> int:
     clips: list[dict[str, Any]] = []
     with predictions_path.open("w", encoding="utf-8", newline="\n") as sink:
         for clip_number, clip_id in enumerate(clip_ids, start=1):
-            row, ground_truth = manifest[clip_id], annotations[clip_id]
-            video_path = videos_directory / row["video_file"]
-            if not video_path.is_file():
-                raise FileNotFoundError(f"Video for {clip_id} not found: {video_path}")
+            row = manifest[clip_id]
+            ground_truth = annotations.get(clip_id, {"has_fall": False, "fall_start_frame": None, "touch_floor_frame": None})
+            video_path = video_paths.get(clip_id)
+            if video_path is None:
+                raise FileNotFoundError(f"Video for {clip_id} not found in configured source tree")
             capture = cv2.VideoCapture(str(video_path))
             if not capture.isOpened():
                 raise RuntimeError(f"Unable to open {video_path}")
@@ -181,12 +210,6 @@ def main() -> int:
                 capture.release()
                 raise RuntimeError(f"FPS mismatch for {clip_id}: manifest={row['fps']}, video={fps}")
             started = perf_counter()
-            print(
-                f"[fail-detect] [{clip_number}/{len(clip_ids)}] Processing {row['video_file']} "
-                f"({row['n_frames']} frames)...",
-                file=sys.stderr,
-                flush=True,
-            )
             try:
                 while True:
                     received, image = capture.read()
@@ -236,8 +259,7 @@ def main() -> int:
                 "duration_seconds": duration_seconds,
             })
             print(
-                f"[fail-detect] [{clip_number}/{len(clip_ids)}] Completed {row['video_file']}: "
-                f"{frame_index} frames in {duration_seconds:.3f} s; alarms={len(alarms)}.",
+                f"[fail-detect] [{clip_number}/{len(clip_ids)}] {clip_id} | обработан | {duration_seconds:.3f} с",
                 file=sys.stderr,
                 flush=True,
             )

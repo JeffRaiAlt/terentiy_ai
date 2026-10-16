@@ -103,14 +103,20 @@ class ServerSettingsTests(unittest.TestCase):
 
     def test_example_config_is_self_contained_and_server_owned(self) -> None:
         project = Path(__file__).resolve().parents[1]
-        with patch.dict(
-            os.environ,
-            {
-                "TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy",
-                "TERENTIY_TOKEN_PEPPER": "test-pepper",
-                "TERENTIY_MEDIA_ROOT": "../runtime-media",
-            },
-            clear=False,
+        # Проверяем только пример TOML и его defaults. Локальный .env.local и
+        # environment процесса проверяются отдельными тестами выше, иначе
+        # конфигурация рабочей машины меняет ожидаемый default (например, ML device).
+        with (
+            patch("terentiy_server.config.settings.load_dotenv"),
+            patch.dict(
+                os.environ,
+                {
+                    "TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy",
+                    "TERENTIY_TOKEN_PEPPER": "test-pepper",
+                    "TERENTIY_MEDIA_ROOT": "../runtime-media",
+                },
+                clear=True,
+            ),
         ):
             settings = ServerSettings.from_file(project / "config" / "server.example.toml")
         self.assertEqual("postgresql+psycopg://user:pass@db:5432/terentiy", settings.database.url)

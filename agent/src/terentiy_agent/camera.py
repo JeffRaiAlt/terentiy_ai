@@ -190,7 +190,10 @@ class VideoDirectoryCameraSource:
     def __init__(self, config: VirtualCameraConfig) -> None:
         self._config, self._cv2 = config, None
         self._files: list[Any] = []
-        self._processed_paths: set[Any] = set()
+        # Only files that still physically remain in the inbox are remembered.
+        # Successfully archived fragments leave the inbox and must be accepted
+        # again if a later delivery reuses the same filename.
+        self._retained_paths: set[Any] = set()
         self._capture: Any | None = None
         self._path: Any | None = None
         self._fps, self._frame_index, self._sequence = 0.0, 0, 0
@@ -314,7 +317,7 @@ class VideoDirectoryCameraSource:
                 path for path in self._config.directory.iterdir()
                 if path.is_file()
                 and path.suffix.lower() in self._extensions
-                and path not in self._processed_paths
+                and path not in self._retained_paths
                 and path not in self._files
             ),
             key=lambda path: path.name.casefold(),
@@ -328,10 +331,12 @@ class VideoDirectoryCameraSource:
         self._capture, self._path = None, None
         if path is None:
             return
-        self._processed_paths.add(path)
         self._timeline_start = self._timeline_end or self._timeline_start
         archive_directory = self._config.archive_directory
         if archive_directory is None:
+            # Without archival the completed file remains visible to the next
+            # scan, so do not replay it indefinitely.
+            self._retained_paths.add(path)
             return
         archive_directory.mkdir(parents=True, exist_ok=True)
         destination = archive_directory / path.name
@@ -340,6 +345,9 @@ class VideoDirectoryCameraSource:
         try:
             shutil.move(str(path), str(destination))
         except OSError as error:
+            # Keep a file that could not be moved out of the inbox from being
+            # replayed in a tight loop. It may be recovered manually later.
+            self._retained_paths.add(path)
             LOGGER.warning("Virtual fragment archive deferred | file=%s | error=%s", path, error)
         else:
             self._source_paths[path.name] = destination

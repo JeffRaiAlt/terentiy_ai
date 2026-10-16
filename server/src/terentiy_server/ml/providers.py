@@ -7,6 +7,8 @@ tracking, JSON и очередь не меняются.
 
 from __future__ import annotations
 
+import os
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +16,42 @@ from typing import Any
 
 from terentiy_server.config.settings import PersonModelConfig, PoseModelConfig
 from terentiy_server.domain.types import OnnxPersonDetector, PersonProvider, PoseProvider
+
+
+_WINDOWS_DLL_DIRECTORY_HANDLES: list[object] = []
+
+
+def _prepare_onnx_cuda_runtime() -> None:
+    """Make locally installed CUDA/cuDNN DLLs visible before importing ORT.
+
+    The score batch files already add these directories to ``PATH``. The
+    long-running worker can instead be launched directly by an IDE or service
+    and so does not inherit the batch-local environment. ONNX Runtime loads
+    cuDNN lazily, on the first CUDA convolution.
+    """
+    if os.name != "nt":
+        return
+
+    program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    candidates = [
+        Path(sys.prefix) / "Lib" / "site-packages" / "torch" / "lib",
+        *sorted((program_files / "NVIDIA GPU Computing Toolkit" / "CUDA").glob("v*/bin/x64"), reverse=True),
+        *sorted((program_files / "NVIDIA" / "CUDNN").glob("v*/bin/*/x64"), reverse=True),
+    ]
+    directories: list[str] = []
+    for directory in candidates:
+        resolved = str(directory)
+        if directory.is_dir() and resolved not in directories:
+            directories.append(resolved)
+
+    # Keep handles alive for the lifetime of ONNX Runtime sessions.
+    for directory in directories:
+        _WINDOWS_DLL_DIRECTORY_HANDLES.append(os.add_dll_directory(directory))
+
+    # cuDNN can load its companion DLLs by name. Preserve the same precedence
+    # as the validated score launchers: PyTorch, CUDA Toolkit, then cuDNN.
+    if directories:
+        os.environ["PATH"] = os.pathsep.join([*directories, os.environ.get("PATH", "")])
 
 
 COCO_KEYPOINT_NAMES = (
@@ -162,6 +200,7 @@ class OnnxRtmdetPersonDetector(PersonDetector):
     def __init__(self, config: PersonModelConfig, device: str) -> None:
         _require_file(config.weights, "RTMDet")
         try:
+            _prepare_onnx_cuda_runtime()
             import onnxruntime as ort
         except ImportError as error:
             raise RuntimeError("Install the 'ml-onnx' extra for provider rtmdet") from error
@@ -246,6 +285,7 @@ class OnnxRtmposeDetector(PoseDetector):
     def __init__(self, config: PoseModelConfig, _device: str) -> None:
         _require_file(config.onnx_detector_weights, "ONNX person detector"); _require_file(config.weights, "RTMPose")
         try:
+            _prepare_onnx_cuda_runtime()
             import onnxruntime as ort
         except ImportError as error:
             raise RuntimeError("Install the 'ml-onnx' extra for provider onnx_rtmpose") from error

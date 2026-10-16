@@ -8,7 +8,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from terentiy_server.config.settings import ServerSettings, config_path_from_environment
-from terentiy_server.persistence.models import Base
+from terentiy_server.persistence.entities import Base
 
 
 config = context.config

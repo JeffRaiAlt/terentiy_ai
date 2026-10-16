@@ -1,15 +1,17 @@
 [evaluation]
 # Только этот режим допустим для baseline person-detect.
 frame_selection = "every_source_frame"
-# CSV-манифест роликов и их сценарных атрибутов, относительно этого файла.
-manifest = "../../data/manifest.csv"
-# Каталог исходных MP4, относительно этого файла.
-videos_directory = "../../data/videos"
-# Каталог покадровой разметки наличия человека, относительно этого файла.
-annotations_directory = "../../data/annotations/presence/V1"
-# Необязательная покадровая bbox-разметка CVAT. При отсутствии XML
-# сохраняется и считается только presence-метрика.
-cvat_annotations_directory = "../../data/annotations/cvat/V1"
+[[evaluation.sources]]
+manifest = "../../../data/fall/manifest.csv"
+videos_directory = "../../../data/fall/videos"
+actions_file = "../../../data/fall/actions.json"
+annotations_directory = "../../../data/fall/annotations"
+
+[[evaluation.sources]]
+manifest = "../../../data/adl/manifest.csv"
+videos_directory = "../../../data/adl/videos"
+actions_file = "../../../data/adl/actions.json"
+annotations_directory = "../../../data/adl/annotations"
 
 [bbox]
 # Детекция засчитывается как найденный человек, если IoU с CVAT bbox не ниже порога.

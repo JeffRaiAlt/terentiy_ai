@@ -188,6 +188,15 @@ class ClipCommandConfig:
 
 
 @dataclass(frozen=True)
+class ZoneBindingConfig:
+    """Небольшой фиксированный набор серверных порогов первого этапа зон."""
+    max_zones_per_camera: int
+    required_observations: int
+    session_timeout_seconds: float
+    evaluator_version: str
+
+
+@dataclass(frozen=True)
 class ServerSettings:
     """Полная неизменяемая конфигурация одного запуска server-процесса."""
     logging: LoggingConfig
@@ -200,6 +209,7 @@ class ServerSettings:
     worker: WorkerConfig
     ml: MlConfig
     clips: ClipCommandConfig
+    zones: ZoneBindingConfig
 
     @classmethod
     def from_file(cls, path: str | Path) -> ServerSettings:
@@ -237,6 +247,9 @@ class ServerSettings:
         person = ml.get("person", {})
         pose = ml.get("pose", {})
         clips = section("clips")
+        zones = data.get("zones", {})
+        if not isinstance(zones, dict):
+            raise ValueError("[zones] must be a table in server configuration")
 
         level = str(logging.get("level", "INFO")).upper()
         # ``file_path`` was the original shared destination.  Retain it for
@@ -334,11 +347,19 @@ class ServerSettings:
                 before_seconds=float(_positive(float(clips.get("before_seconds", 15)), "clips.before_seconds", zero_allowed=True)),
                 after_seconds=float(_positive(float(clips.get("after_seconds", 15)), "clips.after_seconds", zero_allowed=True)),
             ),
+            zones=ZoneBindingConfig(
+                max_zones_per_camera=int(_positive(int(zones.get("max_zones_per_camera", 10)), "zones.max_zones_per_camera")),
+                required_observations=int(_positive(int(zones.get("required_observations", 6)), "zones.required_observations")),
+                session_timeout_seconds=float(_positive(float(zones.get("session_timeout_seconds", 60)), "zones.session_timeout_seconds")),
+                evaluator_version=str(zones.get("evaluator_version", "zone-evaluator-v1")).strip(),
+            ),
         )
         # Проверки диапазонов оставлены после сборки: сообщения об ошибке называют
         # исходное поле, а не промежуточную переменную конструктора dataclass.
         if not settings.security.token_pepper:
             raise ValueError("security.token_pepper must not be empty")
+        if not settings.zones.evaluator_version:
+            raise ValueError("zones.evaluator_version must not be empty")
         if not 0 <= settings.ml.person.confidence_threshold <= 1:
             raise ValueError("ml.person.confidence_threshold must be between 0 and 1")
         if not 0 <= settings.ml.pose.confidence_threshold <= 1:

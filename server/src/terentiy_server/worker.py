@@ -1,8 +1,7 @@
 """Отдельный долгоживущий worker для очередных ML-задач.
 
-Worker не принимает HTTP-запросы. Он получает уже сохранённый кадр через
-``MlJobQueue``, анализирует его локальным ``ServerFrameAnalyzer`` и в отдельной
-транзакции фиксирует JSON/событие/команду клипа.
+Worker не принимает HTTP-запросы. Runtime-host создаёт зависимости и запускает
+polling, а одну job обрабатывает application-сервис ``MlWorkerService``.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from terentiy_server.app import build_worker_components
+from terentiy_server.application.worker import MlWorkerService
 from terentiy_server.config.settings import config_path_from_environment
 from terentiy_server.diagnostics.sink import JsonlMlDiagnosticSink
 from terentiy_server.diagnostics.images import MlDebugImageWriter
@@ -105,60 +105,20 @@ def run(config_path: str | Path | None = None) -> None:
         LOGGER.info("startup setting | %s=%s", name, value)
     stop_requested = Event()
     restore_handlers = _install_shutdown_handlers(stop_requested)
-    current_item = None
+    worker = MlWorkerService(jobs, analyzer, diagnostics)
     try:
         while not stop_requested.is_set():
-            item = jobs.claim_next()
-            if item is None:
+            if not worker.process_next():
                 # Event.wait вместо sleep позволяет первому SIGTERM немедленно
                 # разбудить polling и не ждать полного poll_interval.
                 stop_requested.wait(settings.worker.poll_interval_seconds)
-                continue
-            current_item = item
-            diagnostics.append("ml_job_claimed", {
-                "job_id": item.job_id, "frame_id": item.frame_id, "agent_id": item.agent_id,
-                "camera_id": item.camera_id, "captured_at": item.captured_at, "attempt": item.attempt,
-            })
-            try:
-                # Queue отделяет чтение immutable media от изменения job status;
-                # analyzer ничего не знает о SQLAlchemy и может быть протестирован
-                # как чистый ML-компонент.
-                content = jobs.read_media(item)
-                analysis, fall_detected = analyzer.analyze(item, content)
-                result = jobs.complete(item, analysis, fall_detected=fall_detected)
-                diagnostics.append("ml_job_persisted", {
-                    "job_id": item.job_id, "frame_id": item.frame_id, "agent_id": item.agent_id,
-                    "fall_detected": fall_detected, "event_id": result["event_id"], "command_id": result["command_id"],
-                })
-                LOGGER.info(
-                    "ML job completed | job_id=%s | frame_id=%s | fall=%s | event_id=%s",
-                    item.job_id,
-                    item.frame_id,
-                    fall_detected,
-                    result["event_id"],
-                )
-            except Exception as error:
-                diagnostics.append("ml_job_failed", {
-                    "job_id": item.job_id, "frame_id": item.frame_id, "agent_id": item.agent_id,
-                    "attempt": item.attempt, "error": str(error),
-                })
-                LOGGER.exception("ML job failed | job_id=%s | error=%s", item.job_id, error)
-                jobs.fail(item, str(error))
-            finally:
-                current_item = None
     except KeyboardInterrupt:
-        if current_item is not None:
-            diagnostics.append("ml_job_abandoned", {
-                "job_id": current_item.job_id, "frame_id": current_item.frame_id,
-                "agent_id": current_item.agent_id, "attempt": current_item.attempt,
-            })
-            LOGGER.warning("ML worker force stop | abandoning job_id=%s", current_item.job_id)
-            jobs.abandon(current_item)
+        worker.abandon_current()
     finally:
         # ``release`` снимает все lease данного worker, включая агента без
         # текущей job. После этого другой живой worker может продолжить поток.
         diagnostics.append("worker_stopped", {"drain_requested": stop_requested.is_set()})
-        jobs.release()
+        worker.release()
         engine.dispose()
         restore_handlers()
 

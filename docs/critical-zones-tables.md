@@ -16,7 +16,7 @@
 | `polygon_json` | `JSON` | `[[x, y], …]`, 3–12 вершин, доли кадра 0…1 |
 | `reference_frame_id` | `VARCHAR(36)` | кадр, на котором рисовали |
 | `reference_media_id` | `VARCHAR(36)` | его JPEG — приложение показывает зону поверх него |
-| `state` | `VARCHAR(32)` | `draft` / `binding` / `bound` / `needs_rebinding` |
+| `state` | `VARCHAR(32)` | `draft` / `binding` / `bound` |
 | `version` | `INTEGER` | оптимистическая блокировка `PUT`; растёт при каждом изменении |
 | `created_at`, `updated_at` | `TIMESTAMP WITH TIME ZONE` | |
 

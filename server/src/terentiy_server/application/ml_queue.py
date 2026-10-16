@@ -1,0 +1,105 @@
+"""Durable ML-очередь, независимая от SQLAlchemy и ORM-моделей."""
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any
+from uuid import uuid4
+
+from terentiy_server.application.common import utc_iso, utc_now
+from terentiy_server.application.repositories import CommandRecord, FallEventRecord, FrameRecord, MlJobRecord
+from terentiy_server.application.service_interfaces import MediaService, MlWorkItem, ZoneFrameService
+from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
+from terentiy_server.config.settings import ClipCommandConfig, WorkerConfig
+from terentiy_server.domain.types import AgentCommandStatus, AgentCommandType, FallEventStatus, MlJobStatus
+
+
+class SqlAlchemyMlQueueService:
+    """Use-case worker-а; транзакцией и хранением владеет Unit of Work."""
+
+    def __init__(self, uows: UnitOfWorkFactory, storage: MediaService, worker: WorkerConfig, clips: ClipCommandConfig, worker_id: str, zone_frames: ZoneFrameService) -> None:
+        self.uows, self.storage, self.worker, self.clips, self.worker_id, self.zone_frames = uows, storage, worker, clips, worker_id, zone_frames
+
+    def claim_next(self) -> MlWorkItem | None:
+        with self.uows() as uow:
+            while job := uow.jobs.claim_next(self.worker_id, utc_now(), self.worker.stale_job_after_seconds):
+                frame = uow.frames.frame(job.frame_id)
+                media = uow.frames.media(frame.media_id) if frame else None
+                if frame is not None and media is not None:
+                    source = media.metadata
+                    return MlWorkItem(job.id, frame.id, frame.agent_id, frame.camera_id, frame.captured_at, media.id, media.storage_key, job.attempts, source.get("source_video_name"), source.get("source_video_started_at_seconds"), source.get("source_video_ended_at_seconds"), source.get("source_video_offset_seconds"))
+                uow.jobs.save_job(replace(job, status=MlJobStatus.FAILED, error_message="Frame media is missing", completed_at=utc_now()))
+                if frame is not None:
+                    uow.jobs.release_agent(frame.agent_id, self.worker_id)
+        return None
+
+    def complete(self, item: MlWorkItem, analysis: dict[str, Any], *, fall_detected: bool) -> dict[str, str | None]:
+        with self.uows() as uow:
+            job, frame = self._owned_job(uow, item)
+            uow.frames.set_frame_analysis(frame.id, analysis)
+            uow.jobs.save_job(replace(job, status=MlJobStatus.COMPLETED, completed_at=utc_now(), error_message=None))
+            self.zone_frames.process(replace(frame, analysis=analysis), analysis, uow.zones)
+            if not fall_detected:
+                return {"event_id": None, "command_id": None}
+            event = uow.events.event_for_frame(frame.id)
+            if event is not None:
+                command = uow.commands.command_for_event(event.id)
+                return {"event_id": event.id, "command_id": command.id if command else None}
+            media = uow.frames.media(frame.media_id)
+            if media is None:
+                raise RuntimeError(f"Frame media is missing: {frame.media_id}")
+            event_id, command_id, now = str(uuid4()), str(uuid4()), utc_now()
+            uow.events.save_event(FallEventRecord(
+                id=event_id, agent_id=frame.agent_id, frame_id=frame.id,
+                captured_at=frame.captured_at, status=FallEventStatus.CONFIRMED,
+                analysis=analysis, clip_media_id=None, created_at=now,
+            ))
+            payload: dict[str, Any] = {"event_id": event_id, "captured_at": utc_iso(frame.captured_at), "before_seconds": self.clips.before_seconds, "after_seconds": self.clips.after_seconds}
+            if media.metadata.get("source_video_name"):
+                payload.update({key: media.metadata.get(key) for key in ("source_video_name", "source_video_started_at_seconds", "source_video_ended_at_seconds", "source_video_offset_seconds")})
+            uow.commands.save_command(CommandRecord(
+                id=command_id, agent_id=frame.agent_id, event_id=event_id,
+                type=AgentCommandType.UPLOAD_CLIP, payload=payload,
+                status=AgentCommandStatus.PENDING, result=None, error_code=None,
+                error_message=None, created_at=now, delivered_at=None,
+                acknowledged_at=None,
+            ))
+            return {"event_id": event_id, "command_id": command_id}
+
+    def fail(self, item: MlWorkItem, error: str) -> None:
+        with self.uows() as uow:
+            job, frame = self._owned_job_or_none(uow, item)
+            if job is None or frame is None:
+                return
+            if job.attempts >= self.worker.max_attempts:
+                job = replace(job, status=MlJobStatus.FAILED, completed_at=utc_now())
+            else:
+                job = replace(job, status=MlJobStatus.QUEUED)
+            uow.jobs.save_job(replace(job, locked_at=None, error_message=error[:4000]))
+
+    def abandon(self, item: MlWorkItem) -> None:
+        with self.uows() as uow:
+            job, frame = self._owned_job_or_none(uow, item)
+            if job is None or frame is None:
+                return
+            uow.jobs.save_job(replace(job, status=MlJobStatus.QUEUED, locked_at=None, error_message="Worker stopped before ML processing completed"))
+            uow.jobs.release_agent(frame.agent_id, self.worker_id)
+
+    def read_media(self, item: MlWorkItem) -> bytes:
+        return self.storage.read(item.storage_key)
+
+    def release(self) -> None:
+        with self.uows() as uow:
+            uow.jobs.release_worker(self.worker_id)
+
+    def _owned_job(self, uow: ServerUnitOfWork, item: MlWorkItem) -> tuple[MlJobRecord, FrameRecord]:
+        job, frame = self._owned_job_or_none(uow, item)
+        if job is None or frame is None:
+            raise RuntimeError(f"ML job lease was lost: {item.job_id}")
+        return job, frame
+
+    def _owned_job_or_none(self, uow: ServerUnitOfWork, item: MlWorkItem) -> tuple[MlJobRecord | None, FrameRecord | None]:
+        job = uow.jobs.job(item.job_id)
+        frame = uow.frames.frame(job.frame_id) if job else None
+        if job is None or frame is None or job.status != MlJobStatus.RUNNING or job.attempts != item.attempt or not uow.jobs.worker_has_lease(frame.agent_id, self.worker_id, utc_now()):
+            return None, None
+        return job, frame

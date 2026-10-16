@@ -5,7 +5,9 @@ import unittest
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from tests import test_api_flow as flow
+# unittest discovery starts at ``server/tests``; importing the generic
+# ``tests`` package here can instead resolve the repository-level test suite.
+import test_api_flow as flow
 
 
 class CurrentFrameTests(unittest.TestCase):

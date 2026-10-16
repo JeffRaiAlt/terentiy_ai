@@ -1,0 +1,48 @@
+"""Mobile read use-cases через repositories и Unit of Work."""
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+
+from terentiy_server.application.common import ServiceError, as_utc, utc_iso, utc_now
+from terentiy_server.application.service_interfaces import MediaService
+from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
+from terentiy_server.config.settings import HttpConfig
+
+
+class SqlAlchemyMobileService:
+    def __init__(self, uows: UnitOfWorkFactory, storage: MediaService, http: HttpConfig) -> None: self.uows, self.storage, self.http = uows, storage, http
+    def _household(self, uow: ServerUnitOfWork, mobile_id: str) -> str:
+        mobile = uow.identity.mobile(mobile_id)
+        if mobile is None: raise ServiceError(401, "unauthorized", "Mobile device is not registered")
+        return mobile.household_id
+    def list_agents(self, mobile_id: str) -> dict[str, list[dict[str, Any]]]:
+        with self.uows() as uow:
+            now, household = utc_now(), self._household(uow, mobile_id); items = []
+            for agent in uow.agents.household_agents(household):
+                status = uow.agents.status(agent.id); reported_at = status["reported_at"] if status else None
+                online = bool(status and status["agent_online"] and reported_at and now - as_utc(reported_at) <= timedelta(seconds=self.http.agent_offline_after_seconds))
+                items.append({"agent_id": agent.id, "name": agent.name, "camera_id": agent.camera_id, "online": online})
+            return {"items": items}
+    def list_fall_events(self, mobile_id: str, agent_id: str | None = None) -> dict[str, list[dict[str, Any]]]:
+        with self.uows() as uow:
+            rows = uow.events.household_fall_events(self._household(uow, mobile_id), agent_id)
+            return {"items": [{
+                "id": row.id, "agent_id": row.agent_id, "frame_id": row.frame_id,
+                "frame_media_id": row.frame_media_id, "captured_at": utc_iso(row.captured_at),
+                "status": row.status, "analysis": row.analysis,
+                "clip_media_id": row.clip_media_id, "created_at": utc_iso(row.created_at),
+            } for row in rows]}
+    def read_media(self, mobile_id: str, media_id: str) -> tuple[bytes, str]:
+        with self.uows() as uow:
+            asset = uow.frames.media(media_id)
+            if asset is None or uow.agents.agent(asset.agent_id) is None or uow.agents.agent(asset.agent_id).household_id != self._household(uow, mobile_id): raise ServiceError(404, "media_not_found", "Media was not found")
+            try: return self.storage.read(asset.storage_key), asset.content_type
+            except FileNotFoundError as error: raise ServiceError(404, "media_not_found", "Media file is unavailable") from error
+    def current_frame(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, Any]:
+        with self.uows() as uow:
+            agent = uow.agents.agent(agent_id)
+            if agent is None or agent.household_id != self._household(uow, mobile_id) or agent.camera_id != camera_id: raise ServiceError(404, "agent_not_found", "Agent or camera was not found")
+            frame = uow.frames.latest_frame(agent_id, camera_id)
+            if frame is None or utc_now() - as_utc(frame.received_at) > timedelta(seconds=self.http.agent_offline_after_seconds): raise ServiceError(404, "camera_unavailable", "No recent frame from this camera")
+            return {"frame_id": frame.id, "media_id": frame.media_id, "captured_at": utc_iso(frame.captured_at), "width": frame.width, "height": frame.height}

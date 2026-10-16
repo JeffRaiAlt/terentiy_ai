@@ -70,6 +70,13 @@ class VirtualCameraWatchTests(unittest.TestCase):
                 self.assertTrue(camera.connected)
                 self.assertFalse(camera.exhausted)
 
+                # Inbox deliveries may reuse a filename after the previous
+                # file was archived. A path is not a fragment identity.
+                (inbox / "demo-01.mp4").write_bytes(b"new video")
+                repeated = camera.read_latest(1)
+                self.assertIsNotNone(repeated)
+                self.assertEqual("demo-01.mp4", repeated.source_video_name)
+
     def test_reconnect_keeps_the_fragment_timeline(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             inbox = Path(directory) / "inbox"

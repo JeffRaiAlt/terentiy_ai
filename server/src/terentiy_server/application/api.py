@@ -16,13 +16,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from terentiy_server.domain.types import PrincipalType
-from terentiy_server.application.services import (
-    AgentService,
-    IdentityService,
-    MobileReadService,
-    ServiceError,
-    parse_multipart_metadata,
-)
+from terentiy_server.application.common import ServiceError, parse_multipart_metadata
+from terentiy_server.application.service_interfaces import AgentService, IdentityService, MobileService, ZoneService
 
 
 class MobileActivationRequest(BaseModel):
@@ -57,7 +52,8 @@ class CommandAcknowledgement(BaseModel):
 def create_http_app(
     identity: IdentityService,
     agents: AgentService,
-    mobile: MobileReadService,
+    mobile: MobileService,
+    zones: ZoneService,
     database_ready: Callable[[], bool],
 ) -> FastAPI:
     """Собрать HTTP-приложение из уже созданных сервисов.
@@ -213,6 +209,42 @@ def create_http_app(
         mobile_id: str = Depends(mobile_principal),
     ) -> dict[str, Any]:
         return mobile.current_frame(mobile_id, agent_id, camera_id)
+
+    @app.get("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones")
+    def list_zones(agent_id: str, camera_id: str, mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.list_zones(mobile_id, agent_id, camera_id)
+
+    @app.post("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones", status_code=201)
+    def create_zone(agent_id: str, camera_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.create_zone(mobile_id, agent_id, camera_id, body)
+
+    @app.get("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}")
+    def get_zone(agent_id: str, camera_id: str, zone_id: str, mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.get_zone(mobile_id, agent_id, camera_id, zone_id)
+
+    @app.put("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}")
+    def update_zone(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.update_zone(mobile_id, agent_id, camera_id, zone_id, body)
+
+    @app.delete("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}", status_code=204)
+    def delete_zone(agent_id: str, camera_id: str, zone_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:
+        zones.delete_zone(mobile_id, agent_id, camera_id, zone_id)
+        return Response(status_code=204)
+
+    @app.post("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/binding-sessions", status_code=201)
+    def start_zone_binding(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> JSONResponse:
+        result = zones.start_binding(mobile_id, agent_id, camera_id, zone_id, body)
+        location = f"/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/binding-sessions/{result['binding_session_id']}"
+        return JSONResponse(status_code=201, headers={"Location": location}, content=result)
+
+    @app.get("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/binding-sessions/{binding_session_id}")
+    def get_zone_binding(agent_id: str, camera_id: str, zone_id: str, binding_session_id: str, mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.get_binding(mobile_id, agent_id, camera_id, zone_id, binding_session_id)
+
+    @app.delete("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/binding-sessions/{binding_session_id}", status_code=204)
+    def cancel_zone_binding(agent_id: str, camera_id: str, zone_id: str, binding_session_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:
+        zones.cancel_binding(mobile_id, agent_id, camera_id, zone_id, binding_session_id)
+        return Response(status_code=204)
 
     @app.get("/api/v1/media/{media_id}")
     def get_media(

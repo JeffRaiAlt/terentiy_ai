@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from terentiy_server.ml.pose_rules.aspect_ratio import AspectRatioPositionRule
 from terentiy_server.ml.pose_rules.geometry import body_angle
@@ -142,6 +142,9 @@ class LyingPositionRule(PoseRule):
     use_aspect_ratio: bool = True
     use_lower_body_at_upper_body_level: bool = True
     maximum_lower_body_below_upper_body_baseline_heights: float = 0.2
+    # Это gate confirmation, а не ещё один голос в его score. Поле оставлено
+    # явным, чтобы все PoseRule имели одинаковый доступный контракт веса.
+    weight: float = field(default=0.0, init=False)
 
     def evaluate(self, context: RuleContext) -> RuleResult:
         aspect = AspectRatioPositionRule(self.minimum_aspect_ratio).evaluate(context)
@@ -158,7 +161,7 @@ class LyingPositionRule(PoseRule):
             reason = "lower_body_at_upper_body_level_and_hip_dropped"
         else:
             return RuleResult(
-                "lying_position", "confirmation", 0.0, "boolean", 1.0, False, -1.0, 0.0, 0.0,
+                "lying_position", "confirmation", 0.0, "boolean", 1.0, False, -1.0, 0.0, self.weight,
                 "not_horizontal_bbox_or_axis_and_hip_dropped",
                 {"aspect_ratio_enabled": self.use_aspect_ratio, "aspect_ratio_passed": aspect.passed,
                  "terminal_angle_passed": terminal_angle.passed, "hip_below_baseline_passed": hip_below_baseline.passed,
@@ -166,6 +169,6 @@ class LyingPositionRule(PoseRule):
                  "lower_body_at_upper_body_level_passed": lower_body.passed},
             )
         return RuleResult(
-            "lying_position", "confirmation", 1.0, "boolean", 1.0, True, 0.0, 1.0, 0.0, None,
+            "lying_position", "confirmation", 1.0, "boolean", 1.0, True, 0.0, 1.0, self.weight, None,
             {"reason": reason},
         )

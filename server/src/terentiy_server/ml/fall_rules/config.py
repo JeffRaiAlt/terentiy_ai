@@ -40,6 +40,7 @@ class FallRuleConfig:
     confirmation_hip_drop_body_heights: float
     confirmation_minimum_duration_seconds: float
     confirmation_max_missing_observation_seconds: float
+    confirmation_max_failed_confirmation_gap_seconds: float
     lower_body_enabled: bool
     lower_body_maximum_below_upper_body_baseline_heights: float
     lower_body_weight: float
@@ -82,6 +83,7 @@ class FallRuleConfig:
             confirmation_hip_drop_body_heights=float(confirmation.get("minimum_hip_drop_body_heights", 0.20)),
             confirmation_minimum_duration_seconds=float(confirmation.get("minimum_duration_seconds", 0.5)),
             confirmation_max_missing_observation_seconds=float(confirmation.get("maximum_missing_observation_seconds", 0.3)),
+            confirmation_max_failed_confirmation_gap_seconds=float(confirmation.get("maximum_failed_confirmation_gap_seconds", 0.0)),
             lower_body_enabled=bool(lower_body.get("enabled", True)),
             lower_body_maximum_below_upper_body_baseline_heights=float(lower_body.get("maximum_below_upper_body_baseline_heights", 0.2)),
             lower_body_weight=float(lower_body.get("weight", 1.0)),
@@ -126,6 +128,8 @@ class FallRuleConfig:
             raise ValueError("confirmation.minimum_duration_seconds must not be negative")
         if result.confirmation_max_missing_observation_seconds < 0:
             raise ValueError("confirmation.maximum_missing_observation_seconds must not be negative")
+        if result.confirmation_max_failed_confirmation_gap_seconds < 0:
+            raise ValueError("confirmation.maximum_failed_confirmation_gap_seconds must not be negative")
         if result.lower_body_maximum_below_upper_body_baseline_heights < 0:
             raise ValueError("confirmation.lower_body_at_upper_body_level.maximum_below_upper_body_baseline_heights must not be negative")
         return result

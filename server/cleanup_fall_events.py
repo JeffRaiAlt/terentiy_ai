@@ -25,7 +25,7 @@ from terentiy_server.persistence.database import (  # noqa: E402
     create_database_engine,
     create_session_factory,
 )
-from terentiy_server.persistence.models import (  # noqa: E402
+from terentiy_server.persistence.entities import (  # noqa: E402
     AgentCommand,
     AgentMlLease,
     AgentStatus,

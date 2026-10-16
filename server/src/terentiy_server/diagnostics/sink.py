@@ -12,19 +12,15 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
+
+from terentiy_server.application.service_interfaces import MlDiagnosticService
 
 
 LOGGER = logging.getLogger(__name__)
 
 
-class MlDiagnosticSink(Protocol):
-    """Стабильная граница диагностики; worker не зависит от формата отчёта."""
-
-    def append(self, event_type: str, payload: dict[str, Any]) -> None: ...
-
-
-class NullMlDiagnosticSink:
+class NullMlDiagnosticSink(MlDiagnosticService):
     """Явный no-op для изолированного запуска analyzer без файловой записи."""
 
     def append(self, event_type: str, payload: dict[str, Any]) -> None:
@@ -32,7 +28,7 @@ class NullMlDiagnosticSink:
 
 
 @dataclass(frozen=True)
-class JsonlMlDiagnosticSink:
+class JsonlMlDiagnosticSink(MlDiagnosticService):
     """Писать по одному самодостаточному UTF-8 JSON-объекту на событие.
 
     У каждого worker свой файл в каталоге даты. Это исключает конкурирующие

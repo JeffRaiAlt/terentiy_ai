@@ -10,7 +10,6 @@ from html import escape
 from pathlib import Path
 from statistics import median
 from typing import Any
-from xml.etree import ElementTree
 
 from evaluation_logging import configure_run_logger
 
@@ -21,30 +20,25 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_annotations(path: Path) -> list[dict[str, Any]]:
+def load_annotations(path: Path, clip_id: str, n_frames: int) -> list[dict[str, Any]]:
     if not path.is_file():
-        raise FileNotFoundError(f"Presence annotation was not found: {path}")
-    with path.open("r", encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    required = {"frame_from", "frame_to", "presence", "truncated", "comment"}
-    if not rows or not rows[0] or not required.issubset(rows[0]):
-        raise ValueError(f"Annotation must have header {sorted(required)}: {path}")
+        raise FileNotFoundError(f"Actions JSON was not found: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    clips = payload.get("clips") if isinstance(payload, dict) else None
+    clip = clips.get(clip_id) if isinstance(clips, dict) else None
+    presence = clip.get("presence") if isinstance(clip, dict) else None
+    if not isinstance(presence, list):
+        raise ValueError(f"Missing presence for clip_id={clip_id} in {path}")
     ranges: list[dict[str, Any]] = []
-    for row in rows:
-        frame_from = int(row["frame_from"])
-        frame_to = int(row["frame_to"]) if row["frame_to"].strip() else None
-        presence_text = row["presence"].strip().lower()
-        if presence_text not in {"true", "false"}:
-            raise ValueError(f"presence must be true or false in {path}; got {presence_text!r}")
-        if frame_from < 0 or frame_to is not None and frame_to <= frame_from:
-            raise ValueError(f"Invalid frame range in {path}: {row}")
-        ranges.append({
-            "frame_from": frame_from,
-            "frame_to": frame_to,
-            "presence": presence_text == "true",
-            "truncated": row["truncated"].strip().lower() == "true",
-        })
-    ranges.sort(key=lambda item: item["frame_from"])
+    for item in presence:
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid presence item for clip_id={clip_id}")
+        start, end = int(item["start_frame"]), int(item["end_frame"])
+        if start < 0 or end < start or end >= n_frames:
+            raise ValueError(f"Invalid presence range for clip_id={clip_id}: {item}")
+        ranges.append({"frame_from": start, "frame_to": end + 1, "presence": bool(item["present"]), "truncated": bool(item.get("truncated", False))})
+    if not ranges or ranges[0]["frame_from"] != 0 or ranges[-1]["frame_to"] != n_frames:
+        raise ValueError(f"Presence must cover every frame for clip_id={clip_id}")
     return ranges
 
 
@@ -62,21 +56,32 @@ def empty_counts() -> dict[str, int]:
     return {"tp": 0, "fn": 0, "fp": 0, "tn": 0, "total": 0}
 
 
-def load_cvat_boxes(path: Path) -> dict[int, list[tuple[float, float, float, float]]]:
-    """Return visible person boxes keyed by frame from a CVAT for video XML export."""
+def load_cvat_boxes(path: Path, n_frames: int) -> dict[int, list[tuple[float, float, float, float]]]:
+    """Return visible person boxes keyed by frame from raw CVAT annotation JSON."""
     frames: dict[int, list[tuple[float, float, float, float]]] = {}
-    root = ElementTree.parse(path).getroot()
-    for track in root.findall("track"):
-        if track.get("label") != "person":
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(payload, list):
+        if len(payload) != 1:
+            raise ValueError(f"Expected one CVAT job in {path}")
+        payload = payload[0]
+    if not isinstance(payload, dict) or not isinstance(payload.get("tracks"), list):
+        raise ValueError(f"Invalid CVAT annotations JSON: {path}")
+    for track in payload["tracks"]:
+        if not isinstance(track, dict) or track.get("label") != "person":
             continue
-        for box in track.findall("box"):
-            if box.get("outside") != "0":
+        shapes = sorted((item for item in track.get("shapes", []) if isinstance(item, dict) and item.get("type") == "rectangle"), key=lambda item: int(item["frame"]))
+        for index, box in enumerate(shapes):
+            start = int(box["frame"])
+            stop = int(shapes[index + 1]["frame"]) if index + 1 < len(shapes) else n_frames
+            if box.get("outside", False):
                 continue
-            frame = int(box.attrib["frame"])
-            frames.setdefault(frame, []).append(tuple(
-                float(box.attrib[coordinate])
-                for coordinate in ("xtl", "ytl", "xbr", "ybr")
-            ))
+            points = box.get("points", [])
+            next_points = shapes[index + 1].get("points", points) if index + 1 < len(shapes) else points
+            if not isinstance(points, list) or not isinstance(next_points, list) or len(points) != 4 or len(next_points) != 4:
+                raise ValueError(f"Invalid person rectangle in {path}")
+            for frame in range(start, min(stop, n_frames)):
+                ratio = (frame - start) / (stop - start) if stop > start else 0
+                frames.setdefault(frame, []).append(tuple(float(a) + (float(b) - float(a)) * ratio for a, b in zip(points, next_points)))
     return frames
 
 
@@ -162,11 +167,7 @@ def score_bbox_frame(
 
 def cvat_path_for_clip(clip: dict[str, Any]) -> Path | None:
     configured = clip.get("cvat_annotation_path")
-    if configured:
-        return Path(configured)
-    # Compatibility with runs made before cvat_annotation_path was recorded.
-    presence_path = Path(clip["annotation_path"])
-    return presence_path.parents[2] / "cvat" / presence_path.parent.name / f"{clip['clip_id']}.xml"
+    return Path(configured) if configured else None
 
 
 def metrics(counts: dict[str, int]) -> dict[str, float | int | None]:
@@ -175,6 +176,15 @@ def metrics(counts: dict[str, int]) -> dict[str, float | int | None]:
     recall = tp / (tp + fn) if tp + fn else None
     f1 = 2 * precision * recall / (precision + recall) if precision is not None and recall is not None and precision + recall else None
     return {**counts, "precision": precision, "recall": recall, "f1": f1}
+
+
+def macro_f1(per_clip: dict[str, dict[str, float | int | None]]) -> dict[str, float | int | None]:
+    eligible = [item["f1"] for item in per_clip.values() if int(item["tp"]) + int(item["fn"]) > 0 and item["f1"] is not None]
+    return {
+        "value": sum(float(value) for value in eligible) / len(eligible) if eligible else None,
+        "included_clips": len(eligible),
+        "excluded_negative_only_clips": len(per_clip) - len(eligible),
+    }
 
 
 def display(value: float | int | None) -> str:
@@ -245,7 +255,8 @@ def scenario_coverage(metadata: dict[str, Any]) -> dict[str, dict[str, list[str]
             if field not in coverage:
                 continue
             for value in str(raw_value).split("|"):
-                coverage[field][value].append(str(clip["clip_id"]))
+                if value in coverage[field]:
+                    coverage[field][value].append(str(clip["clip_id"]))
     return coverage
 
 
@@ -294,6 +305,18 @@ def render_report(result: dict[str, Any], metadata: dict[str, Any]) -> str:
         ("frames_with_multiple_boxes", "Кадры с ≥2 bbox"),
         ("extra_boxes_in_multiple_box_frames", "Лишние bbox в этих кадрах"),
     ]
+    bbox_overall = bbox["overall"]
+    f1_summary = (
+        "<section><h2>Сводные F1</h2><table><thead><tr><th>Метрика</th>"
+        "<th>Micro-F1</th><th>Macro-F1 по роликам</th><th>Роликов в macro</th>"
+        "</tr></thead><tbody>"
+        f"<tr><th>Presence</th><td>{display(result['overall']['f1'])}</td>"
+        f"<td>{display(result['macro_f1']['value'])}</td><td>{result['macro_f1']['included_clips']}</td></tr>"
+        f"<tr><th>BBox IoU</th><td>{display(bbox_overall['f1']) if bbox_overall else '—'}</td>"
+        f"<td>{display(bbox['macro_f1']['value'])}</td><td>{bbox['macro_f1']['included_clips']}</td></tr>"
+        "</tbody></table><p>Micro-F1 считается по суммарным TP/FP/FN всех кадров или bbox; "
+        "macro-F1 — это среднее F1 по роликам.</p></section>"
+    )
     return (
         "<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\">"
         "<title>Оценка обнаружения человека</title><style>"
@@ -307,7 +330,8 @@ def render_report(result: dict[str, Any], metadata: dict[str, Any]) -> str:
         ".scenario-group-a>*{background:#eff6ff}.scenario-group-b>*{background:#fefce8}"
         ".scenario-group-a th,.scenario-group-b th{vertical-align:middle}</style>"
         f"<h1>Оценка обнаружения человека: {escape(str(result['run_id']))}</h1>"
-        "<p>Основная метрика при наличии CVAT — BBox IoU: TP — совпавшая с человеком "
+        + f1_summary
+        + "<p>Основная метрика при наличии CVAT — BBox IoU: TP — совпавшая с человеком "
         "детекция; FN — пропущенный человек; FP — лишняя или несовпавшая детекция.</p>"
         + render_settings_table(metadata, bbox["iou_threshold"])
         + render_scenario_coverage(result["scenario_coverage"])
@@ -323,7 +347,7 @@ def render_report(result: dict[str, Any], metadata: dict[str, Any]) -> str:
         "есть ли в кадре хоть одна детекция и есть ли в разметке хоть один человек. "
         "Положение рамки не учитывается, поэтому для CVAT-размеченных роликов это "
         "вспомогательная, а не итоговая оценка.</p>"
-        + render_table("Presence: грубая проверка наличия", "Все ролики", result["overall"], result["per_clip"], presence_columns)
+        + render_table("Presence: проверяет только факт наличия человека в кадре", "Все ролики", result["overall"], result["per_clip"], presence_columns)
         + "<section><h2>Confidence детекций</h2><table><thead><tr><th>Количество bbox</th>"
         "<th>Минимум</th><th>Медиана</th><th>Максимум</th></tr></thead><tbody><tr>"
         f"<td>{display(confidence['count'])}</td><td>{display(confidence['min'])}</td>"
@@ -342,7 +366,7 @@ def main() -> int:
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         annotations = {
-            item["clip_id"]: load_annotations(Path(item["annotation_path"]))
+            item["clip_id"]: load_annotations(Path(item["actions_file"]), item["clip_id"], int(item["n_frames"]))
             for item in metadata["clips"]
         }
         score_config = tomllib.loads(Path(metadata["score_config"]).read_text(encoding="utf-8"))
@@ -351,9 +375,10 @@ def main() -> int:
         if not 0 < iou_threshold <= 1:
             raise ValueError("bbox.iou_threshold must be greater than 0 and at most 1")
         cvat_annotations = {
-            item["clip_id"]: load_cvat_boxes(path)
+            item["clip_id"]: load_cvat_boxes(path, int(item["n_frames"]))
             for item in metadata["clips"]
-            if (path := cvat_path_for_clip(item)).is_file()
+            if item.get("bbox_annotation_path")
+            if (path := Path(str(item["bbox_annotation_path"]))).is_file()
         }
         logger.info("Annotations loaded | clips=%s", ", ".join(annotations))
         logger.info("CVAT bbox annotations loaded | clips=%s", ", ".join(cvat_annotations) or "none")
@@ -389,17 +414,20 @@ def main() -> int:
                     score_bbox_frame(bbox_counts, actual_boxes, predicted_boxes, iou_threshold)
                     score_bbox_frame(clip_bbox_counts, actual_boxes, predicted_boxes, iou_threshold)
                 confidences.extend(float(item["confidence"]) for item in detections)
+        per_clip_metrics = {clip_id: metrics(value) for clip_id, value in per_clip.items()}
         result = {
             "schema_version": 1,
             "run_id": metadata["run_id"],
             "scenario_coverage": scenario_coverage(metadata),
             "overall": metrics(counts),
-            "per_clip": {clip_id: metrics(value) for clip_id, value in per_clip.items()},
+            "per_clip": per_clip_metrics,
+            "macro_f1": macro_f1(per_clip_metrics),
             "bbox_iou": {
                 "iou_threshold": iou_threshold,
                 "annotated_clips": sorted(cvat_annotations),
                 "overall": bbox_metrics(bbox_counts) if cvat_annotations else None,
-                "per_clip": {clip_id: bbox_metrics(value) for clip_id, value in bbox_per_clip.items()},
+                "per_clip": (bbox_per_clip_metrics := {clip_id: bbox_metrics(value) for clip_id, value in bbox_per_clip.items()}),
+                "macro_f1": macro_f1(bbox_per_clip_metrics),
             },
             "detection_summary": {
                 "overall": detection_counts,

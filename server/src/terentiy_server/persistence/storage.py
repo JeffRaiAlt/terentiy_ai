@@ -3,18 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
 from pathlib import Path
 
+from terentiy_server.application.media import StoredMedia
 from terentiy_server.domain.types import MediaKind
-
-
-@dataclass(frozen=True)
-class StoredMedia:
-    """Результат записи, достаточный для атомарного создания ``media_assets``."""
-    storage_key: str
-    byte_size: int
-    sha256: str
 
 
 class FileSystemMediaStorage:

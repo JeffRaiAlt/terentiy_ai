@@ -118,3 +118,11 @@ top_down_crop_margin_ratio = 0.20
 # Длительность видео до и после подтверждённого падения, включаемая в clip, в секундах.
 before_seconds = 15
 after_seconds = 15
+
+[zones]
+# Первый этап критических зон: сервер требует несколько независимых наблюдений
+# щиколоток внутри контура, не доверяя координатам, посчитанным на телефоне.
+max_zones_per_camera = 10
+required_observations = 6
+session_timeout_seconds = 60
+evaluator_version = "zone-evaluator-v1"

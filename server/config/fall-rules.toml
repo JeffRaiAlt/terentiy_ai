@@ -126,6 +126,11 @@ minimum_duration_seconds = 0.5
 # кадре, который сам прошёл confirmation. Измеренный провал score или
 # lying_position сбрасывает таймер сразу независимо от этого параметра.
 maximum_missing_observation_seconds = 0.3
+# Допустимый краткий провал confirmation при существующем track (секунды),
+# только если не удалось построить ось тела из keypoints. При найденной оси,
+# указывающей на не-лежачую позу, timer сбрасывается сразу.
+# Это отдельно от отсутствия track; время считается по captured_at, не кадрам.
+maximum_failed_confirmation_gap_seconds = 0.1
 # Насколько центр таза должен опуститься от раннего положения, в долях высоты bbox.
 minimum_hip_drop_body_heights = 0.20
 # Лежачая поза обязательна для confirmation, если выполнена любая ветка:

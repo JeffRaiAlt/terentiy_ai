@@ -117,6 +117,28 @@ class PoseRuleTests(unittest.TestCase):
         self.assertEqual("candidate", restarted["status"])
         self.assertEqual(0.0, restarted["confirmation_duration_seconds"])
 
+    def test_confirmation_timer_allows_short_failed_confirmation_gap(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        analyzer.rules.confirmation_minimum_duration_seconds = 0.5
+        analyzer.rules.confirmation_max_failed_confirmation_gap_seconds = 0.1
+        passed = RuleResult("lying", "confirmation", 1, "ratio", 1, True, 0, 1, 1)
+        missing_axis = RuleResult(
+            "terminal_body_angle", "confirmation", None, "deg", 55, False, None, 0, 1,
+            skip_reason="no_body_axis",
+        )
+        failed = RuleResult("lying_position", "confirmation", 0, "boolean", 1, False, -1, 0, 0)
+
+        analyzer._rule_evaluator.confirmation = lambda current, history: [passed]
+        analyzer._detect_fall("agent", BASE_TIME, [observation(seconds=1)])
+        analyzer._rule_evaluator.confirmation = lambda current, history: [missing_axis, failed]
+        gap = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.04), [observation(seconds=1.04)])
+        analyzer._rule_evaluator.confirmation = lambda current, history: [passed]
+        restored = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.5), [observation(seconds=1.5)])
+
+        self.assertEqual("temporary_confirmation_gap", gap["track_reports"][0]["confirmation_wait_reason"])
+        self.assertEqual(0.04, gap["track_reports"][0]["confirmation_missing_gap_seconds"])
+        self.assertTrue(restored["detected"])
+
     def test_confirmation_accepts_axis_and_hip_branch_when_bbox_is_not_horizontal(self) -> None:
         analyzer = self._fall_analyzer(cooldown_seconds=30)
         vertical_bbox = RuleResult("aspect_ratio", "confirmation", 0.8, "ratio", 1.2, False, -0.3, 0.67, 1)
@@ -732,24 +754,30 @@ class PoseRuleTests(unittest.TestCase):
         candidate = RuleResult("motion", "candidate", 1, "ratio", 1, True, 0, 1, 1)
         not_lying = RuleResult("lying", "confirmation", 0, "ratio", 1, False, -1, 0, 1)
         lying = RuleResult("lying", "confirmation", 1, "ratio", 1, True, 0, 1, 1)
-        evaluated: list[int] = []
+        evaluated: list[tuple[int, int | None]] = []
 
         analyzer._rule_evaluator.candidate = lambda current, history: [candidate]
-        def confirmation(current, history):
-            evaluated.append(current.track_id)
+        def evaluate_confirmation(current, history, candidate_baseline):
+            evaluated.append((current.track_id, candidate_baseline.track_id if candidate_baseline else None))
             return [not_lying if current.track_id == 1 else lying]
-        analyzer._rule_evaluator.confirmation = confirmation
+        analyzer._rule_evaluator.evaluate_confirmation = evaluate_confirmation
 
         result = analyzer._detect_fall(
             "agent", BASE_TIME,
             [observation(seconds=1), replace(observation(seconds=1), track_id=2)],
         )
 
-        self.assertEqual([1, 2], evaluated)
+        # Для каждого человека считаются результат для state machine и
+        # counterfactual-результат с закреплённым baseline для диагностики.
+        self.assertEqual([(1, None), (1, 1), (2, None), (2, 2)], evaluated)
         self.assertTrue(result["detected"])
         self.assertEqual(2, result["track_id"])
         self.assertEqual([1, 2], [item["track_id"] for item in result["track_reports"]])
         self.assertEqual(["candidate", "fall_confirmed"], [item["status"] for item in result["track_reports"]])
+        self.assertEqual(
+            [["counterfactual_lying"], ["counterfactual_lying"]],
+            [[rule["rule"] for rule in item["counterfactual_rule_results"]] for item in result["track_reports"]],
+        )
 
     def test_candidate_expires_before_a_late_confirmation(self) -> None:
         analyzer = self._fall_analyzer(cooldown_seconds=30)
@@ -831,6 +859,7 @@ class PoseRuleTests(unittest.TestCase):
             track_disappearance_weight=1.0,
             confirmation_minimum_duration_seconds=0.0,
             confirmation_max_missing_observation_seconds=0.3,
+            confirmation_max_failed_confirmation_gap_seconds=0.0,
             candidate_timeout_seconds=3,
         )
         analyzer._tracks = defaultdict(dict)

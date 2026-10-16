@@ -1,3 +1,0 @@
-frame_from,frame_to,presence,truncated,comment
-0,1,false,false,CVAT: person is absent
-1,,true,false,CVAT track: person

@@ -109,6 +109,8 @@ def load_manifest(path: Path) -> dict[str, dict[str, str]]:
             raise ValueError(f"Manifest has invalid fps or n_frames: {row}") from error
         for field, allowed_values in SCENARIO_VALUES.items():
             value = str(row.get(field, "")).strip()
+            if not value:
+                continue
             values = value.split("|") if value else []
             if not values or any(not item or item not in allowed_values for item in values):
                 raise ValueError(
@@ -125,6 +127,27 @@ def load_manifest(path: Path) -> dict[str, dict[str, str]]:
     if len(manifest) != len(rows):
         raise ValueError(f"Manifest contains duplicate clip_id values: {path}")
     return manifest
+
+
+def index_videos(directory: Path) -> dict[str, Path]:
+    videos: dict[str, Path] = {}
+    for path in directory.rglob("*.mp4"):
+        clip_id = path.stem
+        if clip_id in videos:
+            raise ValueError(f"Duplicate clip_id={clip_id!r} in video tree: {videos[clip_id]} and {path}")
+        videos[clip_id] = path
+    return videos
+
+
+def index_annotations(directory: Path) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    if not directory.is_dir():
+        return result
+    for path in directory.rglob("*.json"):
+        if path.stem in result:
+            raise ValueError(f"Duplicate annotation for clip_id={path.stem!r}: {result[path.stem]} and {path}")
+        result[path.stem] = path
+    return result
 
 
 def sha256(path: Path) -> str:
@@ -162,6 +185,14 @@ def load_person_detector(server_config_path: Path) -> tuple[Any, dict[str, Any]]
         "detector_name": detector.name,
     }
     return detector, metadata
+
+
+def inference_runtime(detector: Any, requested_device: str) -> dict[str, str]:
+    session = getattr(detector, "session", None)
+    providers = session.get_providers() if session is not None and hasattr(session, "get_providers") else []
+    active = providers[0] if providers else "unknown"
+    hardware = "GPU (CUDA)" if active == "CUDAExecutionProvider" else "CPU"
+    return {"requested_device": requested_device, "active_provider": active, "hardware": hardware}
 
 
 def git_commit() -> str | None:
@@ -209,14 +240,37 @@ def main() -> int:
         raise ValueError("score.toml must contain [evaluation] and [output]")
     if evaluation.get("frame_selection") != "every_source_frame":
         raise ValueError("Only frame_selection = 'every_source_frame' is supported")
-    manifest_path = resolve_path(score_config_path, str(evaluation["manifest"]))
-    videos_directory = resolve_path(score_config_path, str(evaluation["videos_directory"]))
-    annotations_directory = resolve_path(score_config_path, str(evaluation["annotations_directory"]))
-    cvat_directory_value = evaluation.get("cvat_annotations_directory")
-    cvat_annotations_directory = (
-        resolve_path(score_config_path, str(cvat_directory_value))
-        if cvat_directory_value is not None else None
-    )
+    source_configs = evaluation.get("sources")
+    if not isinstance(source_configs, list) or not source_configs:
+        raise ValueError("evaluation.sources must contain at least one source")
+    manifest: dict[str, dict[str, str]] = {}
+    video_paths: dict[str, Path] = {}
+    actions_files: dict[str, Path] = {}
+    bbox_annotation_paths: dict[str, Path] = {}
+    for source in source_configs:
+        if not isinstance(source, dict):
+            raise ValueError("Each evaluation source must be a TOML table")
+        manifest_path = resolve_path(score_config_path, str(source["manifest"]))
+        actions_file = resolve_path(score_config_path, str(source["actions_file"]))
+        videos_directory = resolve_path(score_config_path, str(source["videos_directory"]))
+        if not actions_file.is_file() or not videos_directory.is_dir():
+            raise FileNotFoundError(f"Invalid evaluation source: {source}")
+        for clip_id, row in load_manifest(manifest_path).items():
+            if clip_id in manifest:
+                raise ValueError(f"Duplicate clip_id in manifests: {clip_id}")
+            manifest[clip_id] = row
+            actions_files[clip_id] = actions_file
+        for clip_id, path in index_videos(videos_directory).items():
+            if clip_id in video_paths:
+                raise ValueError(f"Duplicate clip_id in video sources: {clip_id}")
+            video_paths[clip_id] = path
+        annotations_value = source.get("annotations_directory")
+        if annotations_value is not None:
+            annotations_directory = resolve_path(score_config_path, str(annotations_value))
+            for clip_id, path in index_annotations(annotations_directory).items():
+                if clip_id in bbox_annotation_paths:
+                    raise ValueError(f"Duplicate bbox annotation for clip_id={clip_id}")
+                bbox_annotation_paths[clip_id] = path
     runs_directory = resolve_path(score_config_path, str(output["runs_directory"]))
     artifacts = score_data.get("artifacts", {})
     if not isinstance(artifacts, dict):
@@ -234,7 +288,7 @@ def main() -> int:
     if fps_tolerance < 0:
         raise ValueError("validation.fps_tolerance must be non-negative")
     server_config_path = score_config_path.parent / "server.toml"
-    clip_ids, manifest = load_clip_ids(clip_set_path), load_manifest(manifest_path)
+    clip_ids = load_clip_ids(clip_set_path)
     unknown = [clip_id for clip_id in clip_ids if clip_id not in manifest]
     if unknown:
         raise ValueError(f"Clip set contains IDs absent from manifest: {', '.join(unknown)}")
@@ -249,12 +303,22 @@ def main() -> int:
 
     try:
         detector, detector_metadata = load_person_detector(server_config_path)
+        runtime = inference_runtime(detector, str(detector_metadata["device"]))
+        detector_metadata["active_provider"] = runtime["active_provider"]
         logger.info(
-            "Person detector loaded | provider=%s | name=%s | device=%s | threshold=%s",
+            "Person detector loaded | provider=%s | name=%s | requested_device=%s | active_provider=%s | threshold=%s",
             detector_metadata["provider"],
             detector_metadata["detector_name"],
             detector_metadata["device"],
+            runtime["active_provider"],
             detector_metadata["confidence_threshold"],
+        )
+        print(
+            "[person-detect] Inference runtime | "
+            f"requested={runtime['requested_device']} | person={runtime['hardware']}; "
+            f"ONNX Runtime active={runtime['active_provider']}",
+            file=sys.stderr,
+            flush=True,
         )
         try:
             import cv2
@@ -265,11 +329,13 @@ def main() -> int:
         saved_detection_frames = 0
         prediction_path = run_directory / "predictions.jsonl"
         with prediction_path.open("w", encoding="utf-8", newline="\n") as sink:
-            for clip_id in clip_ids:
+            for clip_number, clip_id in enumerate(clip_ids, start=1):
                 clip_started = perf_counter()
                 logger.info("Clip started | clip_id=%s", clip_id)
                 row = manifest[clip_id]
-                video_path = videos_directory / row["video_file"]
+                video_path = video_paths.get(clip_id)
+                if video_path is None:
+                    raise FileNotFoundError(f"Video for clip_id={clip_id} was not found in configured sources")
                 if not video_path.is_file():
                     raise FileNotFoundError(f"Video for clip_id={clip_id} was not found: {video_path}")
                 capture = cv2.VideoCapture(str(video_path))
@@ -291,13 +357,10 @@ def main() -> int:
                 saved_detection_frames_for_clip = 0
                 clips.append({
                     "clip_id": clip_id,
-                    "video_file": row["video_file"],
+                    "video_file": video_path.relative_to(REPOSITORY_DIRECTORY / "score" / "data").as_posix(),
                     "video_sha256": sha256(video_path),
-                    "annotation_path": str(annotations_directory / f"{clip_id}.csv"),
-                    "cvat_annotation_path": (
-                        str(cvat_annotations_directory / f"{clip_id}.xml")
-                        if cvat_annotations_directory is not None else None
-                    ),
+                    "actions_file": str(actions_files[clip_id]),
+                    "bbox_annotation_path": str(bbox_annotation_paths[clip_id]) if clip_id in bbox_annotation_paths else None,
                     "fps": fps,
                     "n_frames": expected_n_frames,
                     "scenario": {field: row[field] for field in SCENARIO_VALUES},
@@ -350,6 +413,12 @@ def main() -> int:
                     frame_index,
                     saved_detection_frames_for_clip,
                     (perf_counter() - clip_started) * 1000,
+                )
+                print(
+                    f"[person-detect] [{clip_number}/{len(clip_ids)}] {clip_id} | обработан | "
+                    f"{(perf_counter() - clip_started):.3f} с",
+                    file=sys.stderr,
+                    flush=True,
                 )
 
         run_metadata = {

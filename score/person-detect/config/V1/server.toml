@@ -5,7 +5,7 @@
 [ml]
 # Устройство inference. Значение берётся из окружения production-сервера;
 # RTMDet в текущей реализации выполняется через ONNX Runtime на CPU.
-device = "${TERENTIY_ML_DEVICE:-cpu}"
+device = "cuda:0"
 
 [ml.person]
 # Провайдер детектора людей: ultralytics или rtmdet.
