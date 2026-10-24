@@ -2,8 +2,7 @@ from urllib.parse import quote
 
 import cv2
 
-
-CAMERA_IP = "192.168.1.133"
+CAMERA_IP = "192.168.0.10"
 CAMERA_PORT = 554
 CAMERA_USER = "admin"
 CAMERA_PASSWORD = "Admin15_202627"
@@ -18,6 +17,9 @@ rtsp_url = (
     f"rtsp://{CAMERA_USER}:{encoded_password}"
     f"@{CAMERA_IP}:{CAMERA_PORT}/1/1"
 )
+
+rtsp_url = "rtsp://admin:Admin15_202627@192.168.0.10:554/1/1"
+
 
 # Явно используем FFmpeg как backend для RTSP.
 capture = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)

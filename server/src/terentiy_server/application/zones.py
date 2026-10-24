@@ -38,6 +38,22 @@ def _expire(item: BindingSessionRecord, now: datetime) -> BindingSessionRecord:
     return replace(item, state="expired", failure_code=code, failure_message=message, finished_at=now)
 
 
+def _refresh_binding_state(zones: ZoneRepository, zone: ZoneRecord, now: datetime) -> ZoneRecord:
+    """Expire sessions and reconcile their zone in the caller's transaction."""
+    has_active_session = False
+    for item in zones.zone_active_binding_sessions(zone.id):
+        current = _expire(item, now)
+        if current != item:
+            zones.save_binding_session(current)
+        has_active_session = has_active_session or current.state in ACTIVE
+    # A historical expired session must never reset a newer binding attempt.
+    # This also repairs zones left in binding by the previous timeout handling.
+    if zone.state == "binding" and not has_active_session:
+        zone = replace(zone, state="draft", updated_at=now)
+        zones.save_zone(zone)
+    return zone
+
+
 class SqlAlchemyZoneFrameService:
     """Изменяет binding-сессии через репозиторий текущей worker-транзакции."""
 
@@ -47,6 +63,9 @@ class SqlAlchemyZoneFrameService:
     def process(self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository) -> None:
         now = utc_now()
         for item in zones.active_binding_sessions(frame.agent_id, frame.camera_id):
+            zone = zones.zone(item.zone_id)
+            if zone is not None:
+                zone = _refresh_binding_state(zones, zone, now)
             item = _expire(item, now)
             if item.state not in ACTIVE or as_utc(frame.captured_at) < as_utc(item.started_at):
                 zones.save_binding_session(item)
@@ -54,7 +73,6 @@ class SqlAlchemyZoneFrameService:
             if item.last_frame_captured_at and as_utc(frame.captured_at) <= as_utc(item.last_frame_captured_at):
                 zones.save_binding_session(item)
                 continue
-            zone = zones.zone(item.zone_id)
             if zone is None or zone.version != item.zone_version:
                 zones.save_binding_session(replace(item, state="failed", failure_code="zone_version_changed", failure_message="Zone changed while the binding session was active", finished_at=now))
                 continue
@@ -98,7 +116,7 @@ class SqlAlchemyZoneService:
         zone = uow.zones.zone(zone_id)
         if zone is None or zone.agent_id != agent_id or zone.camera_id != camera_id:
             raise ServiceError(404, "zone_not_found", "Zone was not found")
-        return zone
+        return _refresh_binding_state(uow.zones, zone, utc_now())
 
     def _frame(self, uow: ServerUnitOfWork, agent_id: str, camera_id: str, frame_id: object) -> FrameRecord:
         frame = uow.frames.frame(parse_uuid(frame_id, "reference_frame_id"))
@@ -118,7 +136,8 @@ class SqlAlchemyZoneService:
     def list_zones(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, list[dict[str, Any]]]:
         with self.uows() as uow:
             self._camera(uow, mobile_id, agent_id, camera_id)
-            return {"items": [self._zone_json(zone) for zone in uow.zones.camera_zones(agent_id, camera_id)]}
+            now = utc_now()
+            return {"items": [self._zone_json(_refresh_binding_state(uow.zones, zone, now)) for zone in uow.zones.camera_zones(agent_id, camera_id)]}
 
     def get_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str) -> dict[str, Any]:
         with self.uows() as uow:
@@ -177,10 +196,7 @@ class SqlAlchemyZoneService:
             if zone.state == "bound":
                 raise ServiceError(409, "zone_already_bound", "Zone is already bound")
             now = utc_now()
-            active = [_expire(item, now) for item in uow.zones.zone_active_binding_sessions(zone.id)]
-            for item in active:
-                uow.zones.save_binding_session(item)
-            if any(item.state in ACTIVE for item in active):
+            if uow.zones.zone_active_binding_sessions(zone.id):
                 raise ServiceError(409, "zone_binding_in_progress", "A binding session is already active")
             item = BindingSessionRecord(str(uuid4()), zone.id, zone.version, "waiting_for_frame", now, now + timedelta(seconds=self.config.session_timeout_seconds), self.config.required_observations, 0, None, None, False, False, False, None, None, None, None)
             zone = replace(zone, state="binding", updated_at=now)
@@ -190,14 +206,10 @@ class SqlAlchemyZoneService:
 
     def get_binding(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, binding_session_id: str) -> dict[str, Any]:
         with self.uows() as uow:
-            zone = self._zone(uow, mobile_id, agent_id, camera_id, zone_id)
+            self._zone(uow, mobile_id, agent_id, camera_id, zone_id)
             item = uow.zones.binding_session(binding_session_id)
             if item is None or item.zone_id != zone_id:
                 raise ServiceError(404, "binding_session_not_found", "Binding session was not found")
-            item = _expire(item, utc_now())
-            uow.zones.save_binding_session(item)
-            if item.state == "expired" and zone.state == "binding":
-                uow.zones.save_zone(replace(zone, state="draft", updated_at=utc_now()))
             return self._session_json(uow.zones, item)
 
     def cancel_binding(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, binding_session_id: str) -> None:

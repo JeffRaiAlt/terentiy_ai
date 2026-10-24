@@ -9,7 +9,7 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class FallRuleConfig:
-    """Пороговые суммы, веса и параметры правил из ``fall-rules.toml``."""
+    """Пороговые суммы, веса (от 0 до 1) и параметры правил из ``fall-rules.toml``."""
 
     minimum_candidate_score: float
     minimum_confirmation_score: float
@@ -100,8 +100,8 @@ class FallRuleConfig:
             result.hip_below_baseline_weight, result.head_at_hip_weight,
             result.lower_body_weight, result.track_disappearance_weight,
         )
-        if any(weight < 0 for weight in weights):
-            raise ValueError("Fall rule weights must not be negative")
+        if any(not 0 <= weight <= 1 for weight in weights):
+            raise ValueError("Fall rule weights must be between 0 and 1")
         if result.candidate_timeout_seconds <= 0:
             raise ValueError("state.candidate_timeout_seconds must be positive")
         if result.keypoint_span_initial_pixels <= 0 or result.keypoint_span_tracked_pixels <= 0:

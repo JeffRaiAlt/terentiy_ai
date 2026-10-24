@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
@@ -282,6 +283,14 @@ class PoseRuleTests(unittest.TestCase):
              rules.hip_below_baseline_weight, rules.head_at_hip_weight, rules.lower_body_weight, 0.0],
             confirmation_weights,
         )
+
+    def test_rule_config_rejects_weight_above_one(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "config" / "fall-rules.toml"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fall-rules.toml"
+            path.write_text(source.read_text(encoding="utf-8").replace("weight = 1.0", "weight = 1.1", 1), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "weights must be between 0 and 1"):
+                FallRuleConfig.from_file(path)
 
     def test_candidate_state_uses_fractional_score_threshold(self) -> None:
         analyzer = self._fall_analyzer(cooldown_seconds=30)

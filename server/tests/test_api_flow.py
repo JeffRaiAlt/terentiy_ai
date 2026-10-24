@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
@@ -19,6 +21,7 @@ from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlc
 from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig, ZoneBindingConfig
 from terentiy_server.persistence.database import create_session_factory
 from terentiy_server.persistence.entities import Base, FallEvent
+from terentiy_server.persistence.entities.zones import Zone, ZoneBindingSession
 from terentiy_server.persistence.storage import FileSystemMediaStorage
 from terentiy_server.persistence.sqlalchemy_unit_of_work import SqlAlchemyUnitOfWork
 
@@ -303,3 +306,154 @@ class ApiFlowTests(unittest.TestCase):
         self.assertEqual("bound", result.json()["state"])
         self.assertEqual(2, result.json()["progress"]["accepted_observations"])
         self.assertEqual("full", result.json()["progress"]["last_observation"]["quality"])
+
+    def _start_test_binding(self) -> None:
+        agent = self.client.post("/api/v1/agents/activate", json={
+            "installation_code": "INSTALL-TEST", "agent_name": "door", "camera_id": "door-camera", "software_version": "1",
+        }).json()
+        self.binding_agent_url = f"/api/v1/agents/{agent['agent_id']}"
+        self.binding_agent_headers = {"Authorization": f"Bearer {agent['device_token']}"}
+        mobile = self.client.post("/api/v1/mobile/activate", json={
+            "installation_code": "INSTALL-TEST", "device_id": "zone-phone", "pin": "123456",
+        }).json()
+        self.binding_headers = {"Authorization": f"Bearer {mobile['access_token']}"}
+        self.binding_reference_frame = self._analyze_binding_frame({"people": []})
+        self.binding_zones_url = f"{self.binding_agent_url}/cameras/door-camera/zones"
+        created = self.client.post(self.binding_zones_url, headers=self.binding_headers, json={
+            "name": "Door", "polygon": [[0.2, 0.6], [0.8, 0.6], [0.8, 0.95], [0.2, 0.95]],
+            "reference_frame_id": self.binding_reference_frame,
+        })
+        self.assertEqual(201, created.status_code, created.text)
+        self.binding_zone = created.json()
+        self.binding_zone_url = f"{self.binding_zones_url}/{self.binding_zone['zone_id']}"
+        started = self.client.post(f"{self.binding_zone_url}/binding-sessions", headers=self.binding_headers, json={"zone_version": 1})
+        self.assertEqual(201, started.status_code, started.text)
+        self.binding_session = started.json()
+        self.binding_started_at = datetime.fromisoformat(self.binding_session["started_at"].replace("Z", "+00:00"))
+
+    def _analyze_binding_frame(self, analysis: dict[str, object]) -> str:
+        frame_id = str(uuid4())
+        uploaded = self.client.post(
+            f"{self.binding_agent_url}/frames", headers=self.binding_agent_headers,
+            data={"metadata": json.dumps({"frame_id": frame_id, "camera_id": "door-camera", "captured_at": datetime.now(timezone.utc).isoformat(), "width": 100, "height": 100})},
+            files={"image": ("frame.jpg", b"\xff\xd8minimal-jpeg", "image/jpeg")},
+        )
+        self.assertEqual(202, uploaded.status_code, uploaded.text)
+        job = self.jobs.claim_next()
+        self.assertIsNotNone(job)
+        assert job is not None
+        self.jobs.complete(job, analysis, fall_detected=False)
+        return frame_id
+
+    def _assert_binding_expired(self, failure_code: str) -> None:
+        # Inspect persisted state without polling the binding-session endpoint.
+        with self.sessions() as session:
+            zone = session.get(Zone, self.binding_zone["zone_id"])
+            binding = session.get(ZoneBindingSession, self.binding_session["binding_session_id"])
+            assert zone is not None and binding is not None
+            self.assertEqual("draft", zone.state)
+            self.assertEqual(1, zone.version)
+            self.assertEqual("expired", binding.state)
+            self.assertEqual(failure_code, binding.failure_code)
+            self.assertIsNotNone(binding.finished_at)
+
+    def test_get_zone_expires_binding_after_65_seconds_without_session_poll(self) -> None:
+        self._start_test_binding()
+        self._analyze_binding_frame({"people": []})
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("draft", response.json()["state"])
+        self._assert_binding_expired("no_person_detected")
+
+    def test_list_zones_expires_binding_without_session_poll(self) -> None:
+        self._start_test_binding()
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zones_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("draft", response.json()["items"][0]["state"])
+        self._assert_binding_expired("camera_unavailable")
+
+    def test_get_zone_expires_binding_when_no_frames_arrive(self) -> None:
+        self._start_test_binding()
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("draft", response.json()["state"])
+        self._assert_binding_expired("camera_unavailable")
+
+    def test_worker_expires_binding_and_restores_zone_without_mobile_requests(self) -> None:
+        self._start_test_binding()
+        self._analyze_binding_frame({"people": []})
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            self._analyze_binding_frame({"people": []})
+        self._assert_binding_expired("no_person_detected")
+
+    def test_get_binding_expires_session_and_restores_zone(self) -> None:
+        self._start_test_binding()
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=60)):
+            response = self.client.get(
+                f"{self.binding_zone_url}/binding-sessions/{self.binding_session['binding_session_id']}", headers=self.binding_headers,
+            )
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("expired", response.json()["state"])
+        self._assert_binding_expired("camera_unavailable")
+
+    def test_zone_binding_remains_active_before_deadline(self) -> None:
+        self._start_test_binding()
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=59)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("binding", response.json()["state"])
+        with self.sessions() as session:
+            binding = session.get(ZoneBindingSession, self.binding_session["binding_session_id"])
+            assert binding is not None
+            self.assertEqual("waiting_for_frame", binding.state)
+            self.assertIsNone(binding.finished_at)
+
+    def test_restart_binding_and_poll_old_session_preserves_new_attempt(self) -> None:
+        self._start_test_binding()
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            restarted = self.client.post(f"{self.binding_zone_url}/binding-sessions", headers=self.binding_headers, json={"zone_version": 1})
+            self.assertEqual(201, restarted.status_code, restarted.text)
+            new_id = restarted.json()["binding_session_id"]
+            self.assertNotEqual(self.binding_session["binding_session_id"], new_id)
+            old = self.client.get(f"{self.binding_zone_url}/binding-sessions/{self.binding_session['binding_session_id']}", headers=self.binding_headers)
+            self.assertEqual(200, old.status_code, old.text)
+            self.assertEqual("expired", old.json()["state"])
+            zone = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+            self.assertEqual("binding", zone.json()["state"])
+            duplicate = self.client.post(f"{self.binding_zone_url}/binding-sessions", headers=self.binding_headers, json={"zone_version": 1})
+            self.assertEqual(409, duplicate.status_code, duplicate.text)
+        with self.sessions() as session:
+            binding = session.get(ZoneBindingSession, new_id)
+            assert binding is not None
+            self.assertEqual("waiting_for_frame", binding.state)
+            self.assertIsNone(binding.finished_at)
+
+    def test_get_zone_repairs_previously_expired_binding(self) -> None:
+        self._start_test_binding()
+        with self.sessions.begin() as session:
+            binding = session.get(ZoneBindingSession, self.binding_session["binding_session_id"])
+            assert binding is not None
+            binding.state = "expired"
+            binding.failure_code = "camera_unavailable"
+            binding.finished_at = self.binding_started_at + timedelta(seconds=65)
+        response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("draft", response.json()["state"])
+        self._assert_binding_expired("camera_unavailable")
+
+    def test_update_zone_is_not_blocked_by_expired_binding(self) -> None:
+        self._start_test_binding()
+        with self.sessions.begin() as session:
+            binding = session.get(ZoneBindingSession, self.binding_session["binding_session_id"])
+            assert binding is not None
+            binding.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        response = self.client.put(self.binding_zone_url, headers=self.binding_headers, json={
+            "name": "Updated door", "polygon": self.binding_zone["polygon"],
+            "reference_frame_id": self.binding_reference_frame, "version": 1,
+        })
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("draft", response.json()["state"])
+        self.assertEqual(2, response.json()["version"])
