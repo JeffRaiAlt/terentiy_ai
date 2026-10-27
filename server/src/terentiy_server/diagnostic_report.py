@@ -180,6 +180,8 @@ def _reason_json(fall: dict[str, Any], analysis: dict[str, Any]) -> str:
     accepted = diagnostics.get("accepted_candidates", len(analysis.get("poses", [])))
     raw = diagnostics.get("raw_candidates", len(analysis.get("poses", [])))
     value["pose"] = f"{accepted} / {raw}"
+    if isinstance(analysis.get("tracking"), list):
+        value["привязка треков"] = analysis["tracking"]
     value["оценка кандидата"] = _score(fall, "candidate_score")
     value["оценка подтверждения"] = _score(fall, "confirmation_score")
     value["длительность confirmation"] = (
@@ -192,7 +194,15 @@ def _reason_json(fall: dict[str, Any], analysis: dict[str, Any]) -> str:
             if not accepted
             else "pose найден, но ни одно правило кандидата на падение не сработало"
         )
-    return f"<pre>{escape(json.dumps(value, ensure_ascii=False, indent=2))}</pre>"
+    rendered = f"<pre>{escape(json.dumps(value, ensure_ascii=False, indent=2))}</pre>"
+    attempts = diagnostics.get("attempts")
+    if isinstance(attempts, list) and attempts:
+        details = {"отброшено": diagnostics.get("rejected_by_rule", {}), "попытки": attempts}
+        rendered += (
+            '<details><summary>Качество pose и повторные попытки</summary>'
+            f'<pre>{escape(json.dumps(details, ensure_ascii=False, indent=2))}</pre></details>'
+        )
+    return rendered
 
 
 def _display(value: object) -> str:

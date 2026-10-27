@@ -160,15 +160,34 @@ class LyingPositionRule(PoseRule):
         elif self.use_lower_body_at_upper_body_level and lower_body.passed and hip_below_baseline.passed:
             reason = "lower_body_at_upper_body_level_and_hip_dropped"
         else:
+            # OR of alternative evidence branches, each with known/unknown
+            # inputs. A failed bbox branch does not veto missing leg evidence.
+            def conjunction(*results: RuleResult) -> bool | None:
+                if any(result.value is not None and not result.passed for result in results):
+                    return False
+                if any(result.value is None for result in results):
+                    return None
+                return True
+
+            branches = [conjunction(terminal_angle, hip_below_baseline)]
+            if self.use_aspect_ratio:
+                branches.append(conjunction(aspect))
+            if self.use_lower_body_at_upper_body_level:
+                branches.append(conjunction(lower_body, hip_below_baseline))
+            unknown = any(branch is None for branch in branches)
+            unavailable = [result.rule for result in (terminal_angle, hip_below_baseline, lower_body)
+                           if result.value is None]
             return RuleResult(
-                "lying_position", "confirmation", 0.0, "boolean", 1.0, False, -1.0, 0.0, self.weight,
-                "not_horizontal_bbox_or_axis_and_hip_dropped",
+                "lying_position", "confirmation", None if unknown else 0.0, "boolean", 1.0,
+                False, None if unknown else -1.0, 0.0, self.weight,
+                "insufficient_pose_evidence" if unknown else "not_horizontal_bbox_or_axis_and_hip_dropped",
                 {"aspect_ratio_enabled": self.use_aspect_ratio, "aspect_ratio_passed": aspect.passed,
                  "terminal_angle_passed": terminal_angle.passed, "hip_below_baseline_passed": hip_below_baseline.passed,
                  "lower_body_at_upper_body_level_enabled": self.use_lower_body_at_upper_body_level,
-                 "lower_body_at_upper_body_level_passed": lower_body.passed},
+                 "lower_body_at_upper_body_level_passed": lower_body.passed,
+                 "evidence_state": "unknown" if unknown else "negative", "unavailable_rules": unavailable},
             )
         return RuleResult(
             "lying_position", "confirmation", 1.0, "boolean", 1.0, True, 0.0, 1.0, self.weight, None,
-            {"reason": reason},
+            {"reason": reason, "evidence_state": "positive"},
         )

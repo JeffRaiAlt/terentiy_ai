@@ -127,16 +127,18 @@ class PoseRuleTests(unittest.TestCase):
             "terminal_body_angle", "confirmation", None, "deg", 55, False, None, 0, 1,
             skip_reason="no_body_axis",
         )
-        failed = RuleResult("lying_position", "confirmation", 0, "boolean", 1, False, -1, 0, 0)
+        failed = RuleResult("lying_position", "confirmation", None, "boolean", 1, False, None, 0, 0,
+                            skip_reason="insufficient_pose_evidence")
 
         analyzer._rule_evaluator.confirmation = lambda current, history: [passed]
         analyzer._detect_fall("agent", BASE_TIME, [observation(seconds=1)])
         analyzer._rule_evaluator.confirmation = lambda current, history: [missing_axis, failed]
         gap = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.04), [observation(seconds=1.04)])
         analyzer._rule_evaluator.confirmation = lambda current, history: [passed]
+        analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.08), [observation(seconds=1.08)])
         restored = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.5), [observation(seconds=1.5)])
 
-        self.assertEqual("temporary_confirmation_gap", gap["track_reports"][0]["confirmation_wait_reason"])
+        self.assertEqual("insufficient_pose_evidence", gap["track_reports"][0]["confirmation_wait_reason"])
         self.assertEqual(0.04, gap["track_reports"][0]["confirmation_missing_gap_seconds"])
         self.assertTrue(restored["detected"])
 
@@ -161,6 +163,87 @@ class PoseRuleTests(unittest.TestCase):
             "axis_horizontal_and_hip_dropped",
             result["track_reports"][0]["rule_results"][-1]["parameters"]["reason"],
         )
+
+    def test_missing_legs_are_unknown_even_with_a_measured_vertical_axis(self) -> None:
+        baseline = observation(seconds=0, bbox=(0, 0, 100, 200), hip=(50, 50))
+        current = PoseObservation(BASE_TIME + timedelta(seconds=1), 1, (0, 0, 100, 200), (
+            Keypoint("left_shoulder", 40, 40, 0.9), Keypoint("right_shoulder", 60, 40, 0.9),
+            Keypoint("left_hip", 40, 140, 0.9), Keypoint("right_hip", 60, 140, 0.9),
+        ))
+        result = LyingPositionRule(1.2, 55, 0.2).evaluate(
+            RuleContext(current, (baseline, current), 0.5, candidate_baseline=baseline))
+        self.assertIsNone(result.value)
+        self.assertFalse(result.passed)
+        self.assertEqual("insufficient_pose_evidence", result.skip_reason)
+        self.assertIn("lower_body_at_upper_body_level", result.parameters["unavailable_rules"])
+
+    def test_observed_nonlying_pose_is_negative_not_unknown(self) -> None:
+        baseline = observation(seconds=0, hip=(50, 50))
+        current = observation(seconds=1, hip=(50, 50))
+        result = LyingPositionRule(1.2, 55, 0.2).evaluate(
+            RuleContext(current, (baseline, current), 0.5, candidate_baseline=baseline))
+        # A measured lack of hip drop rules out both pose-dependent branches,
+        # even if the lower limbs are absent.
+        self.assertEqual(0, result.value)
+        self.assertEqual("negative", result.parameters["evidence_state"])
+
+    def test_unknown_pose_never_starts_or_confirms_a_fall(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        analyzer.rules.confirmation_minimum_duration_seconds = 0.5
+        unknown = RuleResult("lying_position", "confirmation", None, "boolean", 1, False, None, 0, 0,
+                             skip_reason="insufficient_pose_evidence")
+        score = RuleResult("hip_below_baseline", "confirmation", 1, "ratio", 1, True, 0, 1, 1)
+        analyzer._rule_evaluator.confirmation = lambda current, history: [score, unknown]
+        for seconds in (0, 0.25, 0.5, 1):
+            result = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=seconds), [observation(seconds=seconds)])
+            self.assertFalse(result["detected"])
+            self.assertIsNone(result["track_reports"][0]["confirmation_started_at"])
+
+    def test_missing_leg_evidence_preserves_only_a_short_existing_timer(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        analyzer.rules.confirmation_minimum_duration_seconds = 0.5
+        analyzer.rules.confirmation_max_missing_observation_seconds = 0.3
+        positive = RuleResult("lying_position", "confirmation", 1, "boolean", 1, True, 0, 1, 1)
+        unknown = replace(positive, value=None, passed=False, score=0, skip_reason="insufficient_pose_evidence")
+        analyzer._rule_evaluator.confirmation = lambda current, history: [positive]
+        analyzer._detect_fall("agent", BASE_TIME, [observation(seconds=0)])
+        analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.4), [observation(seconds=0.4)])
+        analyzer._rule_evaluator.confirmation = lambda current, history: [unknown]
+        gap = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.55), [observation(seconds=0.55)])
+        self.assertFalse(gap["detected"])
+        self.assertEqual("insufficient_pose_evidence", gap["track_reports"][0]["confirmation_wait_reason"])
+        analyzer._rule_evaluator.confirmation = lambda current, history: [positive]
+        restored = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.6), [observation(seconds=0.6)])
+        self.assertTrue(restored["detected"])
+
+    def test_long_unknown_gap_expires_even_if_next_call_has_positive_evidence(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        analyzer.rules.confirmation_minimum_duration_seconds = 0.5
+        analyzer.rules.confirmation_max_missing_observation_seconds = 0.3
+        positive = RuleResult("lying_position", "confirmation", 1, "boolean", 1, True, 0, 1, 1)
+        unknown = replace(positive, value=None, passed=False, score=0, skip_reason="insufficient_pose_evidence")
+        analyzer._rule_evaluator.confirmation = lambda current, history: [positive]
+        analyzer._detect_fall("agent", BASE_TIME, [observation(seconds=0)])
+        analyzer._rule_evaluator.confirmation = lambda current, history: [unknown]
+        analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.25), [observation(seconds=0.25)])
+        analyzer._rule_evaluator.confirmation = lambda current, history: [positive]
+        restored = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.6), [observation(seconds=0.6)])
+        self.assertFalse(restored["detected"])
+        self.assertEqual(0, restored["track_reports"][0]["confirmation_duration_seconds"])
+
+    def test_explicit_negative_resets_even_if_another_measurement_is_missing(self) -> None:
+        analyzer = self._fall_analyzer(cooldown_seconds=30)
+        analyzer.rules.confirmation_minimum_duration_seconds = 0.5
+        positive = RuleResult("lying_position", "confirmation", 1, "boolean", 1, True, 0, 1, 1)
+        analyzer._rule_evaluator.confirmation = lambda current, history: [positive]
+        analyzer._detect_fall("agent", BASE_TIME, [observation(seconds=0)])
+        negative = replace(positive, value=0, passed=False, score=0)
+        missing_axis = RuleResult("terminal_body_angle", "confirmation", None, "deg", 55, False, None, 0, 1,
+                                  skip_reason="no_body_axis")
+        analyzer._rule_evaluator.confirmation = lambda current, history: [negative, missing_axis]
+        result = analyzer._detect_fall("agent", BASE_TIME + timedelta(seconds=0.04), [observation(seconds=0.04)])
+        self.assertIsNone(result["track_reports"][0]["confirmation_started_at"])
+        self.assertEqual("lying_failed", result["track_reports"][0]["confirmation_reset_reason"])
 
     def test_confirmation_requires_explicit_lying_position(self) -> None:
         analyzer = self._fall_analyzer(cooldown_seconds=30)

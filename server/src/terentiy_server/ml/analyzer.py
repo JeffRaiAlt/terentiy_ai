@@ -33,9 +33,12 @@ from terentiy_server.ml.frame_report import FrameReport, FrameRuleEvaluator, Tra
 from terentiy_server.ml.pose_rules import (AspectRatioPositionRule, BodyOrientationPositionRule, HeadAtHipRule,
                                            HipBelowBaselineRule, MinimumKeypointConfidenceRule,
                                            LowerBodyAtUpperBodyLevelRule, MinimumKeypointSpanRule, LyingPositionRule, TerminalBodyAngleRule,
-                                           filter_keypoint_confidence, has_minimum_keypoint_span)
+                                           filter_keypoint_confidence)
 from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
 from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleResult
+from terentiy_server.ml.tracking import TrackingRecovery, recovery_evidence, unambiguous_recoveries
+from terentiy_server.ml.pose_rules.geometry import body_axis_length
+from terentiy_server.ml.pose_rules.quality import pose_suitability
 
 
 LOGGER = logging.getLogger(__name__)
@@ -52,6 +55,7 @@ def _configuration_snapshot(config: MlConfig, rules: FallRuleConfig) -> dict[str
         "tracking": {
             "history_seconds": config.tracking_history_seconds,
             "iou_threshold": config.tracking_iou_threshold,
+            "recovery": asdict(TrackingRecovery.from_config(config)),
         },
         "disappearance": {
             "max_consecutive_pose_misses": config.tracking_max_consecutive_pose_misses,
@@ -132,6 +136,7 @@ class ServerFrameAnalyzer:
         self._counterfactual_baselines: dict[tuple[str, int], PoseObservation] = {}
         self._confirmation_started_at: dict[tuple[str, int], datetime] = {}
         self._confirmation_last_observed_at: dict[tuple[str, int], datetime] = {}
+        self._confirmation_unknown_since: dict[tuple[str, int], tuple[datetime, float]] = {}
         self._confirmation_continuity_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self._disappeared_candidates: dict[str, list[int]] = defaultdict(list)
         # В virtual replay шкала rules может начаться заново после рестарта
@@ -212,7 +217,7 @@ class ServerFrameAnalyzer:
         # от предыдущего фрагмента.
         self._reset_changed_virtual_source(item)
         self._reset_rewound_agent_timeline(item.agent_id, self._rule_time(item))
-        poses, pose_diagnostics = self._detect_poses(image, person_candidates, item.agent_id)
+        poses, pose_diagnostics = self._detect_poses(image, person_candidates, item.agent_id, self._rule_time(item))
         # Привязка pose к прошлому bbox создаёт устойчивый track_id, затем rules
         # получают историю только этого человека, а не всех людей в кадре.
         observations = self._build_observations(item, poses, person_candidates)
@@ -234,6 +239,7 @@ class ServerFrameAnalyzer:
             "people": people,
             "poses": [self._observation_json(observation) for observation in observations],
             "pose_diagnostics": pose_diagnostics,
+            "tracking": self._tracking_diagnostics,
             "rule_configuration": {"fingerprint": self._rule_config_fingerprint, "values": self._rule_config},
             "fall": fall,
             "processing_time_ms": round((perf_counter() - started) * 1000, 3),
@@ -299,12 +305,13 @@ class ServerFrameAnalyzer:
 
     def _detect_poses(
         self, image: Any, people: list[PersonCandidate], agent_id: str | None = None,
+        rule_at: datetime | None = None,
     ) -> tuple[list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]], dict[str, Any]]:
         """Запустить pose внутри bbox каждого человека и вернуть общие координаты.
 
         Top-down путь сохраняет прежнее поведение edge-агента: расширенный crop
-        повышает детализацию лежащей фигуры, а пустой результат повторяется после
-        поворота crop на 90°. Bbox person detector-а остаётся bbox для tracker-а,
+        повышает детализацию лежащей фигуры. Пустой или непригодный результат
+        повторяется после поворота crop на 90°. Bbox person detector-а остаётся bbox для tracker-а,
         поэтому смена pose-provider не дестабилизирует track_id.
         """
         result: list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]] = []
@@ -312,33 +319,68 @@ class ServerFrameAnalyzer:
             "MinimumKeypointSpanRule.initial": 0,
             "MinimumKeypointSpanRule.tracked": 0,
         }
-        for person in people:
+        attempts = []
+        axis_ratio = getattr(self.rules, "body_axis_minimum_length_ratio", 0.15)
+        scale_limit = getattr(self.rules, "vertical_maximum_current_to_reference_scale_ratio", 2.0)
+        for person_index, person in enumerate(people):
             crop, left, top = self._crop_person(image, person.bbox_xyxy)
             if crop is None:
                 continue
-            candidates = self._pose_model.detect(crop)
-            rotated = False
-            if not candidates:
-                import cv2
-                candidates = self._pose_model.detect(cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE))
-                rotated = True
-            if not candidates:
-                continue
-            raw_candidates += len(candidates)
-            candidates = [filter_keypoint_confidence(candidate, self.config.pose.keypoint_confidence_threshold) for candidate in candidates]
             minimum_span, span_rule_name = self._keypoint_span_threshold(agent_id, person.bbox_xyxy)
-            before_span_filter = len(candidates)
-            candidates = [candidate for candidate in candidates if has_minimum_keypoint_span(candidate, minimum_span)]
-            rejected_by_rule[span_rule_name] += before_span_filter - len(candidates)
-            if not candidates:
+            reference_axis = None
+            tracks = self._tracks.get(agent_id, {}) if agent_id is not None else {}
+            reference_tracks = [track for track in tracks.values() if track.observations
+                                and rule_at is not None
+                                and 0 < (rule_at - track.observations[-1].captured_at).total_seconds() <= TrackingRecovery.from_config(self.config).max_gap_seconds
+                                and self._iou(track.bbox_xyxy, person.bbox_xyxy) >= self.config.tracking_iou_threshold]
+            if reference_tracks:
+                previous = max(reference_tracks, key=lambda track: self._iou(track.bbox_xyxy, person.bbox_xyxy)).observations[-1]
+                reference_axis = body_axis_length(previous, self.config.pose.keypoint_confidence_threshold, axis_ratio)
+            evaluated = []
+            person_attempts = []
+            for rotated in (False, True):
+                if rotated:
+                    import cv2
+                    input_image = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+                else:
+                    input_image = crop
+                candidates = self._pose_model.detect(input_image)
+                raw_candidates += len(candidates)
+                usable_count = 0
+                pass_results = []
+                for candidate in candidates:
+                    filtered = filter_keypoint_confidence(candidate, self.config.pose.keypoint_confidence_threshold)
+                    # Assess both attempts in source coordinates, not rotated crop coordinates.
+                    restored = tuple(self._restore_keypoint(p, left, top, crop.shape[0], rotated) for p in filtered.keypoints)
+                    global_candidate = PoseCandidate(None, candidate.confidence, tuple(
+                        ProviderKeypoint(p.name, p.x, p.y, p.confidence) for p in restored))
+                    quality = pose_suitability(global_candidate, minimum_span,
+                                              (person.bbox_xyxy[3] - person.bbox_xyxy[1]) * axis_ratio,
+                                              reference_axis, scale_limit)
+                    pass_results.append(quality)
+                    if quality.rejection:
+                        name = span_rule_name if quality.rejection == "minimum_keypoint_span" else quality.rejection
+                        rejected_by_rule[name] = rejected_by_rule.get(name, 0) + 1
+                    else:
+                        usable_count += 1
+                        evaluated.append((quality.rank, rotated, restored))
+                best = max(pass_results, key=lambda quality: (quality.rejection is None, quality.rank), default=None)
+                person_attempts.append({"orientation": "rotated_90" if rotated else "original",
+                                        "raw_candidates": len(candidates), "usable_candidates": usable_count,
+                                        "retry_reasons": list(best.retry_reasons) if best else ["no_pose"]})
+                if not rotated and best is not None and best.rejection is None and not best.retry_reasons:
+                    break
+            if not evaluated:
+                attempts.append({"person_index": person_index, "selected": None, "attempts": person_attempts})
                 continue
-            selected = max(candidates, key=lambda candidate: candidate.confidence)
-            result.append((
-                person.bbox_xyxy,
-                tuple(self._restore_keypoint(point, left, top, crop.shape[0], rotated) for point in selected.keypoints),
-            ))
+            # max is stable: an equally usable rotated result never replaces the original.
+            _, rotated, keypoints = max(evaluated, key=lambda entry: entry[0])
+            result.append((person.bbox_xyxy, keypoints))
+            attempts.append({"person_index": person_index, "selected": "rotated_90" if rotated else "original",
+                             "attempts": person_attempts})
         rejected = {name: count for name, count in rejected_by_rule.items() if count}
-        return result, {"raw_candidates": raw_candidates, "accepted_candidates": len(result), "rejected_by_rule": rejected}
+        return result, {"raw_candidates": raw_candidates, "accepted_candidates": len(result),
+                        "rejected_by_rule": rejected, "attempts": attempts}
 
     def _keypoint_span_threshold(
         self, agent_id: str | None, bbox: tuple[float, float, float, float],
@@ -383,11 +425,9 @@ class ServerFrameAnalyzer:
     ) -> list[PoseObservation]:
         """Связать pose текущего JPEG с track-ами данного агента.
 
-        Алгоритм: вычисляем IoU каждой пары ``старый track × новая pose``;
-        сортируем пары по убыванию IoU; жадно выбираем непересекающиеся пары
-        выше ``tracking_iou_threshold``. Непривязанные позы создают новые track,
-        а track без совпадения удаляется после четырёх кадров. Это дешёвый
-        tracker без отдельной ML-модели, достаточный для короткой истории правил.
+        Сначала связываем bbox по IoU, затем восстанавливаем однозначные
+        недавние треки по положению и torso keypoints. Person без pose также
+        участвует в сопоставлении один-к-одному, но не создаёт observation.
         """
         rule_at = self._rule_time(item)
         self._reset_rewound_agent_timeline(item.agent_id, rule_at)
@@ -400,13 +440,16 @@ class ServerFrameAnalyzer:
             person.bbox_xyxy for person in (people or [])
             if person.bbox_xyxy not in pose_boxes
         ]
-        unmatched = set(range(len(poses)))
+        detections = poses + [(bbox, ()) for bbox in people_without_pose]
+        unmatched = set(range(len(detections)))
         assignments: dict[int, int] = {}
+        methods: dict[int, str] = {}
+        recovery_details: dict[int, dict[str, float]] = {}
         # Сначала рассматриваем наиболее похожие bbox, чтобы один хороший матч
         # не был вытеснен несколькими более слабыми совпадениями.
         candidates = sorted(
             (
-                (self._iou(track.bbox_xyxy, poses[index][0]), track_id, index)
+                (self._iou(track.bbox_xyxy, detections[index][0]), track_id, index)
                 for track_id, track in tracks.items()
                 for index in unmatched
             ),
@@ -417,18 +460,34 @@ class ServerFrameAnalyzer:
             if iou < self.config.tracking_iou_threshold or track_id in used_tracks or index not in unmatched:
                 continue
             assignments[index] = track_id
+            methods[index] = "iou"
             used_tracks.add(track_id)
             unmatched.remove(index)
+        policy = TrackingRecovery.from_config(self.config)
+        confidence = getattr(getattr(self.config, "pose", None), "keypoint_confidence_threshold", 0.5)
+        recovery_pairs = {}
+        for track_id, track in tracks.items():
+            previous = track.observations[-1] if track.observations else None
+            for index, (bbox, keypoints) in enumerate(detections):
+                evidence = recovery_evidence(previous, bbox, keypoints, rule_at, confidence, policy)
+                if evidence is not None:
+                    recovery_pairs[track_id, index] = evidence
+        for track_id, index in unambiguous_recoveries(recovery_pairs, policy.ambiguity_margin):
+            if track_id in used_tracks or index not in unmatched:
+                continue
+            assignments[index] = track_id
+            methods[index] = "pose_recovery"
+            recovery_details[index] = recovery_pairs[track_id, index]
+            used_tracks.add(track_id)
+            unmatched.remove(index)
+        # A person-only match keeps the identity alive without inventing pose
+        # points or extending any confirmation timer.
+        for index, track_id in assignments.items():
+            if index >= len(poses):
+                tracks[track_id].bbox_xyxy = detections[index][0]
+                tracks[track_id].missed = 0
         for track_id, track in list(tracks.items()):
             if track_id not in used_tracks:
-                visible_bbox = next((
-                    bbox for bbox in people_without_pose
-                    if self._iou(track.bbox_xyxy, bbox) >= self.config.tracking_iou_threshold
-                ), None)
-                if visible_bbox is not None:
-                    track.bbox_xyxy = visible_bbox
-                    track.missed = 0
-                    continue
                 track.missed += 1
                 if track.missed > self.config.tracking_max_consecutive_pose_misses:
                     pending = getattr(self, "_pending_candidates", {})
@@ -458,6 +517,7 @@ class ServerFrameAnalyzer:
                         })
                     del tracks[track_id]
         observations: list[PoseObservation] = []
+        self._tracking_diagnostics = []
         # History ограничена временем, а не числом кадров: частота камеры может
         # меняться, но физический интервал правила должен остаться постоянным.
         cutoff = rule_at - timedelta(seconds=self.config.tracking_history_seconds)
@@ -466,6 +526,7 @@ class ServerFrameAnalyzer:
             if track_id is None:
                 track_id, self._next_track_id = self._next_track_id, self._next_track_id + 1
                 tracks[track_id] = _Track(bbox, 0, deque())
+                methods[index] = "new_track"
             track = tracks[track_id]
             track.bbox_xyxy, track.missed = bbox, 0
             observation = PoseObservation(rule_at, track_id, bbox, keypoints)
@@ -473,6 +534,16 @@ class ServerFrameAnalyzer:
                 track.observations.popleft()
             track.observations.append(observation)
             observations.append(observation)
+            self._tracking_diagnostics.append({
+                "track_id": track_id, "method": methods[index],
+                **recovery_details.get(index, {}),
+            })
+        for index, track_id in assignments.items():
+            if index >= len(poses):
+                self._tracking_diagnostics.append({
+                    "track_id": track_id, "method": methods[index], "pose_missing": True,
+                    **recovery_details.get(index, {}),
+                })
         return observations
 
     def _reset_rewound_agent_timeline(self, agent_id: str, rule_at: datetime) -> None:
@@ -544,6 +615,10 @@ class ServerFrameAnalyzer:
                 key: observed_at for key, observed_at in self._confirmation_last_observed_at.items()
                 if key[0] != agent_id
             }
+        if hasattr(self, "_confirmation_unknown_since"):
+            self._confirmation_unknown_since = {
+                key: value for key, value in self._confirmation_unknown_since.items() if key[0] != agent_id
+            }
         if hasattr(self, "_confirmation_continuity_events"):
             self._confirmation_continuity_events.pop(agent_id, None)
         if hasattr(self, "_disappeared_candidates"):
@@ -587,6 +662,11 @@ class ServerFrameAnalyzer:
         Остальные track-решения остаются в ``track_reports`` и не теряются.
         """
         rule_at = rule_at or event_at
+        if not hasattr(self, "_confirmation_unknown_since"):
+            self._confirmation_unknown_since = {}
+        for key in list(self._confirmation_unknown_since):
+            if key not in self._confirmation_started_at:
+                self._confirmation_unknown_since.pop(key, None)
         track_reports: list[TrackFrameReport] = []
         decisions: list[tuple[int, dict[str, Any], tuple[str, int] | None]] = []
         observed_track_ids = {observation.track_id for observation in observations}
@@ -666,6 +746,8 @@ class ServerFrameAnalyzer:
             candidate_key = (agent_id, observation.track_id)
             pending_until = self._pending_candidates.get(candidate_key)
             candidate_was_pending = pending_until is not None and observation.captured_at <= pending_until
+            if not candidate_was_pending:
+                self._confirmation_unknown_since.pop(candidate_key, None)
             if pending_until is not None and not candidate_was_pending:
                 self._pending_candidates.pop(candidate_key, None)
                 self._candidate_baselines.pop(candidate_key, None)
@@ -715,12 +797,26 @@ class ServerFrameAnalyzer:
             lying_position_passed = (
                 lying_position_result is None or lying_position_result.passed
             )
+            lying_unknown = lying_position_result is not None and lying_position_result.value is None
+            possible_confirmation_score = confirmation_score + sum(
+                result.weight for result in confirmation_results if result.value is None
+            )
+            score_unknown = (
+                lying_position_passed and confirmation_score < self.rules.minimum_confirmation_score
+                and possible_confirmation_score >= self.rules.minimum_confirmation_score
+            )
+            evidence_unknown = lying_unknown or score_unknown
+            unknown_limit = (self.rules.confirmation_max_missing_observation_seconds if lying_unknown
+                             else self.rules.confirmation_max_failed_confirmation_gap_seconds)
             confirmation_score_passed = (
                 candidate_active
                 and lying_position_passed
                 and confirmation_score >= self.rules.minimum_confirmation_score
             )
             if confirmation_score_passed:
+                unknown_since = self._confirmation_unknown_since.pop(candidate_key, None)
+                if unknown_since is not None and (observation.captured_at - unknown_since[0]).total_seconds() > unknown_since[1]:
+                    confirmation_started_at = None
                 if confirmation_started_at is None:
                     confirmation_started_at = observation.captured_at
                     self._confirmation_started_at[candidate_key] = confirmation_started_at
@@ -738,25 +834,21 @@ class ServerFrameAnalyzer:
                     if confirmation_started_at is not None and last_confirmation_at is not None
                     else None
                 )
-                # Короткая нестабильность keypoints не должна обнулять уже
-                # начатое подтверждение. Но при найденной оси тела её
-                # не-горизонтальный угол — это реальный отрицательный признак,
-                # а не потеря наблюдения, поэтому он сбрасывает таймер сразу.
-                pose_axis_missing = any(
-                    result.rule == "terminal_body_angle" and result.skip_reason == "no_body_axis"
-                    for result in confirmation_results
-                )
+                # Missing evidence is not a measured negative pose. Preserve
+                # only an existing timer for a bounded gap, never confirm here.
                 confirmation_gap_allowed = (
                     failed_gap is not None
-                    and failed_gap <= self.rules.confirmation_max_failed_confirmation_gap_seconds
-                    and pose_axis_missing
+                    and failed_gap <= unknown_limit
+                    and evidence_unknown
                 )
                 if confirmation_gap_allowed:
+                    self._confirmation_unknown_since[candidate_key] = (last_confirmation_at, unknown_limit)
                     confirmation_duration = max(
                         0.0,
                         (observation.captured_at - confirmation_started_at).total_seconds(),
                     )
                 else:
+                    self._confirmation_unknown_since.pop(candidate_key, None)
                     self._confirmation_started_at.pop(candidate_key, None)
                     getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
                     confirmation_started_at = None
@@ -764,7 +856,9 @@ class ServerFrameAnalyzer:
             if candidate_active and not confirmation_score_passed:
                 if confirmation_started_at is None:
                     confirmation_reset_reason = (
-                        "lying_failed" if not lying_position_passed else "confirmation_score_below_threshold"
+                        "pose_evidence_timeout" if evidence_unknown and failed_gap is not None
+                        else "lying_failed" if not lying_position_passed and not lying_unknown
+                        else "confirmation_score_below_threshold" if not evidence_unknown else None
                     )
             track_report = replace(
                 evaluated,
@@ -778,7 +872,11 @@ class ServerFrameAnalyzer:
                 confirmation_duration_seconds=confirmation_duration,
                 confirmation_required_duration_seconds=self.rules.confirmation_minimum_duration_seconds,
                 confirmation_reset_reason=confirmation_reset_reason,
-                confirmation_wait_reason=("temporary_confirmation_gap" if not confirmation_score_passed and confirmation_started_at is not None else None),
+                confirmation_wait_reason=(
+                    "insufficient_pose_evidence" if candidate_active and lying_unknown
+                    else "temporary_confirmation_gap" if not confirmation_score_passed and confirmation_started_at is not None
+                    else None
+                ),
                 confirmation_missing_gap_seconds=(failed_gap or 0.0),
                 counterfactual_rule_results=counterfactual_results,
             )

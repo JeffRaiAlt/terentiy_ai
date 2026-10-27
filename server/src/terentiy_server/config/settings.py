@@ -178,6 +178,11 @@ class MlConfig:
     tracking_max_consecutive_pose_misses: int
     tracking_iou_threshold: float
     fall_cooldown_seconds: float
+    tracking_recovery_max_gap_seconds: float = 1.0
+    tracking_recovery_max_center_distance: float = 0.75
+    tracking_recovery_max_keypoint_distance: float = 0.75
+    tracking_recovery_max_scale_ratio: float = 3.0
+    tracking_recovery_ambiguity_margin: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -341,6 +346,16 @@ class ServerSettings:
                 tracking_history_seconds=float(_positive(float(ml.get("tracking_history_seconds", 15)), "ml.tracking_history_seconds")),
                 tracking_max_consecutive_pose_misses=int(_positive(int(ml.get("tracking_max_consecutive_pose_misses", 4)), "ml.tracking_max_consecutive_pose_misses")),
                 tracking_iou_threshold=float(ml.get("tracking_iou_threshold", 0.2)),
+                **{
+                    f"tracking_recovery_{name}": float(_positive(
+                        float(ml.get(f"tracking_recovery_{name}", default)), f"ml.tracking_recovery_{name}",
+                    ))
+                    for name, default in (
+                        ("max_gap_seconds", 1.0), ("max_center_distance", 0.75),
+                        ("max_keypoint_distance", 0.75), ("max_scale_ratio", 3.0),
+                        ("ambiguity_margin", 0.15),
+                    )
+                },
                 fall_cooldown_seconds=float(_positive(float(ml.get("fall_cooldown_seconds", 30)), "ml.fall_cooldown_seconds", zero_allowed=True)),
             ),
             clips=ClipCommandConfig(

@@ -180,6 +180,7 @@ class ServerSettingsTests(unittest.TestCase):
         analyzer.rules = SimpleNamespace(keypoint_span_initial_pixels=1, keypoint_span_tracked_pixels=1)
         pose = PoseCandidate(None, 0.9, (
             ProviderKeypoint("left_hip", 2, 3, 0.8), ProviderKeypoint("right_hip", 4, 5, 0.8),
+            ProviderKeypoint("left_shoulder", 16, 3, 0.8),
         ))
         analyzer._pose_model = Mock()
         analyzer._pose_model.detect.side_effect = [[], [pose]]
@@ -193,7 +194,10 @@ class ServerSettingsTests(unittest.TestCase):
         point = poses[0][1][0]
         # Crop: x=6..34, y=12..68. Inverse of 90° clockwise rotation is (x, y)=(y', h-1-x').
         self.assertEqual((9, 65, 0.8), (point.x, point.y, point.confidence))
-        self.assertEqual({"raw_candidates": 1, "accepted_candidates": 1, "rejected_by_rule": {}}, diagnostics)
+        self.assertEqual(1, diagnostics["raw_candidates"])
+        self.assertEqual(1, diagnostics["accepted_candidates"])
+        self.assertEqual({}, diagnostics["rejected_by_rule"])
+        self.assertEqual("rotated_90", diagnostics["attempts"][0]["selected"])
 
 
 class StorageAndSecurityTests(unittest.TestCase):
@@ -306,7 +310,10 @@ class StorageAndSecurityTests(unittest.TestCase):
                     "captured_at": "2026-09-23T10:00:00Z", "storage_key": "frame/ab/frame.jpg",
                     "source_video_name": "fragment-01.mp4", "source_video_started_at_seconds": 0,
                     "source_video_ended_at_seconds": 20, "source_video_offset_seconds": 4.5,
-                    "analysis": {"processing_time_ms": 12.5, "poses": [{"track_id": 7, "keypoints": [{}, {}]}], "fall": {
+                    "analysis": {"tracking": [{"track_id": 7, "method": "pose_recovery"}],
+                                 "pose_diagnostics": {"attempts": [{"person_index": 0, "selected": "rotated_90",
+                                     "attempts": [{"retry_reasons": ["missing_lower_body"]}]}]},
+                                 "processing_time_ms": 12.5, "poses": [{"track_id": 7, "keypoints": [{}, {}]}], "fall": {
                         "detected": True, "status": "fall_confirmed", "track_id": 7,
                         "candidate_score": 1.0, "candidate_score_required": 1.0,
                         "confirmation_score": 1.0, "confirmation_score_required": 1.0,
@@ -334,6 +341,11 @@ class StorageAndSecurityTests(unittest.TestCase):
         self.assertIn("Инференс, мс", html)
         self.assertIn("Детекция", html)
         self.assertIn("&quot;решение&quot;: &quot;ПАДЕНИЕ&quot;", html)
+        self.assertIn("привязка треков", html)
+        self.assertIn("pose_recovery", html)
+        self.assertIn("Качество pose и повторные попытки", html)
+        self.assertIn("missing_lower_body", html)
+        self.assertIn("rotated_90", html)
         self.assertIn("&quot;track_id&quot;: 7", html)
         self.assertIn("&quot;оценка кандидата&quot;: &quot;1.0 / 1.0&quot;", html)
         self.assertIn("&quot;оценка подтверждения&quot;: &quot;1.0 / 1.0&quot;", html)

@@ -73,6 +73,13 @@ tracking_history_seconds = 15
 tracking_max_consecutive_pose_misses = 4
 # Минимальный IoU bbox для связи текущей позы с существующим track.
 tracking_iou_threshold = 0.2
+# Восстановление трека при резком изменении позы: допустимый возраст (секунды),
+# смещения в диагоналях прошлого bbox, изменение размера и отрыв от альтернатив.
+tracking_recovery_max_gap_seconds = 1.0
+tracking_recovery_max_center_distance = 0.75
+tracking_recovery_max_keypoint_distance = 0.75
+tracking_recovery_max_scale_ratio = 3.0
+tracking_recovery_ambiguity_margin = 0.15
 # Минимальный интервал в секундах между подтверждёнными падениями одного track.
 fall_cooldown_seconds = 30
 
