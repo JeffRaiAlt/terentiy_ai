@@ -9,7 +9,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, select
 
 from terentiy_server.application.api import create_http_app
 from terentiy_server.application.installations import Installation, InstallationCodeRegistry
@@ -21,7 +21,7 @@ from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlc
 from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig, ZoneBindingConfig
 from terentiy_server.persistence.database import create_session_factory
 from terentiy_server.persistence.entities import Base, FallEvent
-from terentiy_server.persistence.entities.zones import Zone, ZoneBindingSession
+from terentiy_server.persistence.entities.zones import Zone, ZoneBindingSession, ZoneRule
 from terentiy_server.persistence.storage import FileSystemMediaStorage
 from terentiy_server.persistence.sqlalchemy_unit_of_work import SqlAlchemyUnitOfWork
 
@@ -306,6 +306,101 @@ class ApiFlowTests(unittest.TestCase):
         self.assertEqual("bound", result.json()["state"])
         self.assertEqual(2, result.json()["progress"]["accepted_observations"])
         self.assertEqual("full", result.json()["progress"]["last_observation"]["quality"])
+
+    def test_zone_rules_switch_and_patch_keep_binding(self) -> None:
+        agent = self.client.post("/api/v1/agents/activate", json={
+            "installation_code": "INSTALL-TEST", "agent_name": "door", "camera_id": "door-camera", "software_version": "1",
+        }).json()
+        agent_headers = {"Authorization": f"Bearer {agent['device_token']}"}
+        mobile = self.client.post("/api/v1/mobile/activate", json={
+            "installation_code": "INSTALL-TEST", "device_id": "rules-phone", "pin": "123456",
+        }).json()
+        headers = {"Authorization": f"Bearer {mobile['access_token']}"}
+        base_time = datetime.now(timezone.utc)
+
+        def upload_and_analyze(number: int, captured_at: datetime, analysis: dict[str, object]) -> str:
+            frame_id = f"00000000-0000-0000-0000-0000000004{number:02d}"
+            response = self.client.post(
+                f"/api/v1/agents/{agent['agent_id']}/frames", headers=agent_headers,
+                data={"metadata": json.dumps({"frame_id": frame_id, "camera_id": "door-camera", "captured_at": captured_at.isoformat().replace("+00:00", "Z"), "width": 100, "height": 100})},
+                files={"image": ("frame.jpg", b"\xff\xd8minimal-jpeg", "image/jpeg")},
+            )
+            self.assertEqual(202, response.status_code, response.text)
+            item = self.jobs.claim_next(); self.assertIsNotNone(item)
+            assert item is not None
+            self.jobs.complete(item, analysis, fall_detected=False)
+            return frame_id
+
+        zones_url = f"/api/v1/agents/{agent['agent_id']}/cameras/door-camera/zones"
+        polygon = [[0.2, 0.6], [0.8, 0.6], [0.8, 0.95], [0.2, 0.95]]
+        reference = upload_and_analyze(1, base_time, {"people": []})
+
+        # Без rules и enabled — включена, одно правило «вход, всегда».
+        plain = self.client.post(zones_url, headers=headers, json={"name": "Окно", "polygon": polygon, "reference_frame_id": reference})
+        self.assertEqual(201, plain.status_code, plain.text)
+        self.assertTrue(plain.json()["enabled"])
+        self.assertEqual(1, plain.json()["revision"])
+        self.assertEqual([{"rule_id": plain.json()["rules"][0]["rule_id"], "trigger": "enter"}], plain.json()["rules"])
+
+        night = {"trigger": "exit", "schedule": {"from": "22:00", "to": "07:00", "time_zone": "Europe/Moscow"}}
+        created = self.client.post(zones_url, headers=headers, json={
+            "name": "Дверь", "polygon": polygon, "reference_frame_id": reference, "enabled": True, "rules": [night],
+        })
+        self.assertEqual(201, created.status_code, created.text)
+        zone = created.json()
+        self.assertEqual("exit", zone["rules"][0]["trigger"])
+        self.assertEqual(night["schedule"], zone["rules"][0]["schedule"])
+        zone_url = f"{zones_url}/{zone['zone_id']}"
+
+        for bad in (
+            [{"trigger": "stay"}],
+            [{"trigger": "enter", "schedule": {"from": "09:00", "to": "09:00", "time_zone": "Europe/Moscow"}}],
+            [{"trigger": "enter", "schedule": {"from": "9:00", "to": "10:00", "time_zone": "Europe/Moscow"}}],
+            [{"trigger": "enter", "schedule": {"from": "09:00", "to": "10:00", "time_zone": "Mars/Base"}}],
+            [{"trigger": "enter"}] * 6,
+        ):
+            response = self.client.post(zones_url, headers=headers, json={"name": "X", "polygon": polygon, "reference_frame_id": reference, "rules": bad})
+            self.assertEqual(422, response.status_code, bad)
+            self.assertEqual("invalid_zone", response.json()["code"], bad)
+
+        started = self.client.post(f"{zone_url}/binding-sessions", headers=headers, json={"zone_version": 1})
+        self.assertEqual(201, started.status_code, started.text)
+        pose = {"people": [{"bbox_xyxy": [35, 20, 65, 85]}], "poses": [{"track_id": 1, "bbox_xyxy": [35, 20, 65, 85], "keypoints": [{"name": "left_ankle", "x": 45, "y": 80, "confidence": 0.9}, {"name": "right_ankle", "x": 55, "y": 80, "confidence": 0.9}]}]}
+        upload_and_analyze(2, base_time + timedelta(seconds=1), pose)
+        upload_and_analyze(3, base_time + timedelta(seconds=2), pose)
+        self.assertEqual("bound", self.client.get(zone_url, headers=headers).json()["state"])
+
+        # Переключатель и имя не трогают привязку и версию разметки.
+        switched = self.client.patch(zone_url, headers=headers, json={"revision": 1, "enabled": False, "name": "Входная дверь"})
+        self.assertEqual(200, switched.status_code, switched.text)
+        self.assertEqual(("bound", 1, 2, False, "Входная дверь"), (switched.json()["state"], switched.json()["version"], switched.json()["revision"], switched.json()["enabled"], switched.json()["name"]))
+
+        stale = self.client.patch(zone_url, headers=headers, json={"revision": 1, "enabled": True})
+        self.assertEqual(409, stale.status_code)
+        self.assertEqual("zone_revision_conflict", stale.json()["code"])
+
+        # Правила заменяются целиком; rule_id сохраняет идентичность прежнего правила.
+        rule_id = zone["rules"][0]["rule_id"]
+        ruled = self.client.patch(zone_url, headers=headers, json={"revision": 2, "rules": [{"rule_id": rule_id, "trigger": "enter"}, night]})
+        self.assertEqual(200, ruled.status_code, ruled.text)
+        self.assertEqual(rule_id, ruled.json()["rules"][0]["rule_id"])
+        self.assertNotIn("schedule", ruled.json()["rules"][0])
+        self.assertEqual("exit", ruled.json()["rules"][1]["trigger"])
+        self.assertEqual("bound", ruled.json()["state"])
+
+        half = self.client.patch(zone_url, headers=headers, json={"revision": 3, "polygon": polygon})
+        self.assertEqual(422, half.status_code)
+
+        # Перерисовка через PATCH требует текущего кадра и сбрасывает привязку.
+        fresh = upload_and_analyze(4, base_time + timedelta(seconds=3), {"people": []})
+        redrawn = self.client.patch(zone_url, headers=headers, json={"revision": 3, "polygon": [[0.1, 0.5], [0.9, 0.5], [0.9, 0.95]], "reference_frame_id": fresh})
+        self.assertEqual(200, redrawn.status_code, redrawn.text)
+        self.assertEqual(("draft", 2, 4, False), (redrawn.json()["state"], redrawn.json()["version"], redrawn.json()["revision"], redrawn.json()["enabled"]))
+        self.assertEqual(2, len(redrawn.json()["rules"]))
+
+        self.assertEqual(204, self.client.delete(zone_url, headers=headers).status_code)
+        with self.sessions() as session:
+            self.assertEqual([], list(session.scalars(select(ZoneRule).where(ZoneRule.zone_id == zone["zone_id"]))))
 
     def _start_test_binding(self) -> None:
         agent = self.client.post("/api/v1/agents/activate", json={

@@ -89,6 +89,25 @@ class ZoneRecord:
     version: int
     created_at: datetime
     updated_at: datetime
+    enabled: bool = True
+    revision: int = 1
+
+
+@dataclass(frozen=True)
+class ZoneRuleRecord:
+    """Условие тревоги. Без промежутка (``active_from`` is None) действует круглосуточно.
+
+    ``active_from``/``active_to`` — ``HH:MM`` в ``time_zone`` (IANA). Если конец
+    раньше начала, промежуток идёт через полночь; начало входит, конец — нет.
+    """
+
+    id: str
+    zone_id: str
+    position: int
+    trigger: str
+    active_from: str | None
+    active_to: str | None
+    time_zone: str | None
 
 
 @dataclass(frozen=True)
@@ -222,6 +241,8 @@ class ZoneRepository(Protocol):
     def camera_zones(self, agent_id: str, camera_id: str) -> list[ZoneRecord]: ...
     def save_zone(self, record: ZoneRecord) -> None: ...
     def delete_zone(self, zone_id: str) -> None: ...
+    def zone_rules(self, zone_id: str) -> list[ZoneRuleRecord]: ...
+    def replace_zone_rules(self, zone_id: str, rules: list[ZoneRuleRecord]) -> None: ...
     def binding_session(self, session_id: str) -> BindingSessionRecord | None: ...
     def active_binding_sessions(self, agent_id: str, camera_id: str) -> list[BindingSessionRecord]: ...
     def zone_active_binding_sessions(self, zone_id: str) -> list[BindingSessionRecord]: ...
