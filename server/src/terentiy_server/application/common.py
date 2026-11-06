@@ -8,6 +8,10 @@ from typing import Any
 from uuid import UUID
 
 
+class RetryableDatabaseError(RuntimeError):
+    """A transaction was rolled back and may be retried after a short delay."""
+
+
 class ServiceError(RuntimeError):
     """Стабильная application-ошибка, преобразуемая HTTP-адаптером."""
     def __init__(self, status: int, code: str, message: str) -> None:

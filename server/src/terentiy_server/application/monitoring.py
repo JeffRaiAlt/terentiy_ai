@@ -2,8 +2,11 @@
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
+import logging
 
 from terentiy_server.application.common import as_utc, utc_iso, utc_now
+from terentiy_server.application.common import RetryableDatabaseError
+from terentiy_server.application.zones import expire_camera_bindings
 from terentiy_server.application.monitoring_records import MonitoringEventRecord
 from terentiy_server.application.monitoring_interruptions import reset_delays
 from terentiy_server.application.observations import ObservationFactory
@@ -105,11 +108,16 @@ class DetectionLossWatchdog:
         with self.uows() as uow:
             cameras = uow.monitoring.cameras()
         for camera in cameras:
-            with self.uows() as uow:
-                self._camera(camera, uow, utc_now())
+            try:
+                with self.uows() as uow:
+                    self._camera(camera, uow, utc_now())
+            except RetryableDatabaseError:
+                logging.getLogger(__name__).warning("Camera busy; retrying next tick | agent_id=%s", camera.id)
 
     def _camera(self, camera: AgentRecord, uow: ServerUnitOfWork, now: datetime) -> None:
-        uow.monitoring.lock_camera(camera.id)
+        if not uow.monitoring.try_lock_camera(camera.id):
+            return
+        expire_camera_bindings(uow.zones, camera.id, camera.camera_id, now)
         state = uow.monitoring.camera_state(camera.id)
         state.setdefault("loss_since", utc_iso(now))
         last_result = state.get("last_result_at")

@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from terentiy_server.diagnostics.frame_context import FrameContextFilter
 
 
 class _MoscowFormatter(logging.Formatter):
@@ -37,7 +38,7 @@ def configure_logging(
     if not isinstance(numeric_level, int):
         raise ValueError(f"Unsupported logging level: {level}")
     formatter = _MoscowFormatter(
-        f"%(asctime)s | %(levelname)-8s | {process_name} | %(name)s | %(message)s"
+        f"%(asctime)s | %(levelname)-8s | {process_name} | %(name)s | frame_id=%(frame_id)s | %(message)s"
     )
     handlers: list[logging.Handler] = []
     if console:
@@ -59,6 +60,7 @@ def configure_logging(
     root.handlers.clear()
     root.setLevel(numeric_level)
     for handler in handlers:
+        handler.addFilter(FrameContextFilter())
         root.addHandler(handler)
 
     # Uvicorn normally configures these loggers separately, so its startup and

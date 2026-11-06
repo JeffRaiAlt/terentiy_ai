@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import create_engine
+from sqlalchemy.exc import DBAPIError
+from terentiy_server.application.common import RetryableDatabaseError
 
 from terentiy_server.application.repositories import HouseholdRecord, MobileRecord
 from terentiy_server.application.unit_of_work import ServerUnitOfWork
@@ -15,6 +17,17 @@ from terentiy_server.persistence.sqlalchemy_unit_of_work import SqlAlchemyUnitOf
 
 
 class UnitOfWorkTests(unittest.TestCase):
+    def test_deadlock_is_rolled_back_and_reported_as_retryable(self) -> None:
+        class Deadlock(Exception):
+            sqlstate = "40P01"
+
+        with self.assertRaises(RetryableDatabaseError):
+            with SqlAlchemyUnitOfWork(self.sessions) as uow:
+                uow.identity.save_household(HouseholdRecord("rolled-back", "Test", datetime.now(timezone.utc)))
+                raise DBAPIError("statement", {}, Deadlock())
+        with self.sessions() as session:
+            self.assertIsNone(session.get(Household, "rolled-back"))
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.engine = create_engine(f"sqlite+pysqlite:///{Path(self.temporary.name) / 'uow.db'}")

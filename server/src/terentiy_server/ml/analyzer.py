@@ -208,9 +208,11 @@ class ServerFrameAnalyzer:
         # OpenCV возвращает BGR-массив; все нынешние provider адаптеры принимают
         # именно его и сами выполняют нужную для модели нормализацию/RGB-конверсию.
         image = self._decode_jpeg(jpeg)
+        LOGGER.info("Frame decoded | frame_id=%s", item.frame_id)
         # Person и pose запускаются отдельно: person-результат диагностический,
         # а pose даёт keypoints, по которым считаются правила падения.
         person_candidates = self._person_model.detect(image)
+        LOGGER.info("Person detection completed | frame_id=%s", item.frame_id)
         people = self._people_json(person_candidates)
         # Сбросить историю до применения hysteresis: независимый virtual MP4
         # или перезапущенный virtual replay не должен получить track/cooldown
@@ -218,14 +220,18 @@ class ServerFrameAnalyzer:
         self._reset_changed_virtual_source(item)
         self._reset_rewound_agent_timeline(item.agent_id, self._rule_time(item))
         poses, pose_diagnostics = self._detect_poses(image, person_candidates, item.agent_id, self._rule_time(item))
+        LOGGER.info("Pose detection completed | frame_id=%s", item.frame_id)
         # Привязка pose к прошлому bbox создаёт устойчивый track_id, затем rules
         # получают историю только этого человека, а не всех людей в кадре.
         observations = self._build_observations(item, poses, person_candidates)
+        LOGGER.info("Tracking completed | frame_id=%s", item.frame_id)
         # Cooldown — продуктовая защита от дубликатов событий. Он должен идти
         # по реальному времени захвата кадра, а не по времени внутри MP4,
         # которое используется только для физических скоростей pose-правил.
         fall = self._detect_fall(item.agent_id, item.captured_at, observations, self._rule_time(item))
-        # Это публичный сохранённый контракт captured_frames.analysis_json.
+        LOGGER.info("Fall rules completed | frame_id=%s", item.frame_id)
+        # Формат результата для обработки, временной контрольной точки и события
+        # падения. В завершённом кадре полный результат повторно не сохраняется.
         # Округление уменьшает размер JSON, не меняя точности, нужной правилам:
         # правила уже вычислены по исходным float до этой сериализации.
         analysis = {

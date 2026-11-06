@@ -3,7 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import test_api_flow as flow
@@ -11,10 +11,13 @@ from terentiy_server.application.common import ServiceError
 from terentiy_server.app import _watch_cameras
 from terentiy_server.application.monitoring import DetectionLossWatchdog, ZoneMonitoringProcessor
 from terentiy_server.application.notifications import MobileNotificationService
+from terentiy_server.application.worker import MlWorkerService
 from terentiy_server.application.repositories import HouseholdRecord, MobileRecord
 from terentiy_server.config.settings import MonitoringConfig
 from terentiy_server.domain.monitoring import BoundaryPolicy, Observation, RuleSpec, ZoneEvaluator
 from terentiy_server.persistence.sqlalchemy_unit_of_work import SqlAlchemyUnitOfWork
+from terentiy_server.persistence.entities.zones import Zone, ZoneBinding, ZoneBindingSession
+from sqlalchemy import select
 
 
 POLYGON = [[0.2, 0.6], [0.8, 0.6], [0.8, 0.95], [0.2, 0.95]]
@@ -180,6 +183,67 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.assertEqual(2, len(self.events()))
         self.assertTrue(all(event["type"] == "detection_lost" for event in self.events()))
 
+    def test_watchdog_expires_binding_without_frames_or_api_polling(self) -> None:
+        created = self.flow.client.post(self.flow.binding_zones_url, headers=self.flow.binding_headers, json={"name": "Timeout", "polygon": POLYGON, "reference_frame_id": self.flow.binding_reference_frame}).json()
+        url = self.flow.binding_zones_url + "/" + created["zone_id"]
+        started = self.flow.client.post(url + "/binding-sessions", headers=self.flow.binding_headers, json={"zone_version": 1}).json()
+        late = datetime.fromisoformat(started["started_at"].replace("Z", "+00:00")) + timedelta(seconds=65)
+        watchdog = DetectionLossWatchdog(self.uows, MonitoringConfig())
+        with patch("terentiy_server.application.monitoring.utc_now", return_value=late):
+            watchdog.tick()
+        with self.flow.sessions() as session:
+            zone = session.get(Zone, created["zone_id"])
+            binding = session.get(ZoneBindingSession, started["binding_session_id"])
+            self.assertEqual("draft", zone.state)
+            self.assertEqual("expired", binding.state)
+            self.assertIsNotNone(binding.finished_at)
+
+    def test_redraw_deletes_binding_history_for_put_and_patch(self) -> None:
+        url, headers = self.flow.binding_zone_url, self.flow.binding_headers
+        old_session = self.flow.binding_session["binding_session_id"]
+        for method in ("put", "patch"):
+            with self.subTest(method=method):
+                zone = self.flow.client.get(url, headers=headers).json()
+                payload = {"polygon": POLYGON, "reference_frame_id": self.flow.binding_reference_frame}
+                if method == "put":
+                    payload.update(name="Redrawn", version=zone["version"])
+                else:
+                    payload["revision"] = zone["revision"]
+                response = getattr(self.flow.client, method)(url, headers=headers, json=payload)
+                self.assertEqual(200, response.status_code, response.text)
+                self.assertEqual("draft", response.json()["state"])
+                for operation in (self.flow.client.get, self.flow.client.delete):
+                    self.assertEqual(404, operation(url + "/binding-sessions/" + old_session, headers=headers).status_code)
+                with self.flow.sessions() as session:
+                    self.assertEqual([], list(session.scalars(select(ZoneBindingSession).where(ZoneBindingSession.zone_id == zone["zone_id"]))))
+                    self.assertEqual([], list(session.scalars(select(ZoneBinding).where(ZoneBinding.zone_id == zone["zone_id"]))))
+                started = self.flow.client.post(url + "/binding-sessions", headers=headers, json={"zone_version": response.json()["version"]})
+                self.assertEqual(201, started.status_code, started.text)
+                old_session = started.json()["binding_session_id"]
+                self.flow._analyze_binding_frame(POSE)
+                self.flow._analyze_binding_frame(POSE)
+                self.assertEqual("bound", self.flow.client.get(url, headers=headers).json()["state"])
+
+    def test_version_mismatch_finishes_session_and_zone_in_same_transaction(self) -> None:
+        url, headers = self.flow.binding_zone_url, self.flow.binding_headers
+        redrawn = self.flow.client.put(url, headers=headers, json={"name": "Redrawn", "polygon": POLYGON, "reference_frame_id": self.flow.binding_reference_frame, "version": 1})
+        self.assertEqual(200, redrawn.status_code, redrawn.text)
+        started = self.flow.client.post(url + "/binding-sessions", headers=headers, json={"zone_version": 2}).json()
+        # Exercise the defensive branch by simulating inconsistent stored versions.
+        with self.flow.sessions.begin() as session:
+            session.get(ZoneBindingSession, started["binding_session_id"]).zone_version = 1
+        self.flow._analyze_binding_frame(POSE)
+        # Inspect the DB directly: no GET reconciliation or watchdog pass.
+        with self.flow.sessions() as session:
+            zone = session.get(Zone, self.flow.binding_zone["zone_id"])
+            binding = session.get(ZoneBindingSession, started["binding_session_id"])
+            self.assertEqual("draft", zone.state)
+            self.assertFalse(zone.enabled)
+            self.assertEqual("failed", binding.state)
+            self.assertEqual("zone_version_changed", binding.failure_code)
+            self.assertIsNotNone(binding.finished_at)
+
+
     def test_camera_gap_resets_dwell_and_stale_frames_do_not_restore_it(self) -> None:
         self.enable([{"trigger": "enter", "hold_seconds": 40}])
         self.observe(0)
@@ -285,6 +349,60 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.assertEqual([], self.events())
         self.observe(20)
         self.assertEqual(1, len(self.events()))
+
+    def _enqueue_fall_frame(self) -> str:
+        frame_id = str(uuid4())
+        response = self.flow.client.post(
+            self.flow.binding_agent_url + "/frames", headers=self.flow.binding_agent_headers,
+            data={"metadata": json.dumps({"frame_id": frame_id, "camera_id": "door-camera", "captured_at": datetime.now(timezone.utc).isoformat(), "width": 100, "height": 100})},
+            files={"image": ("frame.jpg", b"\xff\xd8minimal-jpeg", "image/jpeg")},
+        )
+        self.assertEqual(202, response.status_code, response.text)
+        return frame_id
+
+    def test_zone_and_binding_errors_do_not_lose_fall_or_clip_command(self) -> None:
+        self.enable()
+        for component in (self.flow.jobs.zone_frames, self.flow.jobs.monitoring):
+            with self.subTest(component=type(component).__name__):
+                frame_id = self._enqueue_fall_frame()
+                analyzer = Mock()
+                analyzer.analyze.return_value = ({"people": [], "fall": {"detected": True}}, True)
+                worker = MlWorkerService(self.flow.jobs, analyzer, Mock())
+                with patch.object(component, "process", side_effect=RuntimeError("zone failure")), self.assertLogs("terentiy_server.application.ml_queue", level="ERROR"):
+                    self.assertTrue(worker.process_next())
+                with self.uows() as uow:
+                    event = uow.events.event_for_frame(frame_id)
+                    self.assertIsNotNone(event)
+                    command = uow.commands.command_for_event(event.id)
+                    self.assertIsNotNone(command)
+                    self.assertEqual("upload_clip", command.type)
+                    notification = uow.monitoring.event(event.id)
+                    self.assertEqual("fall", notification.kind)
+                self.assertEqual(1, analyzer.analyze.call_count)
+                self.assertIsNone(self.flow.jobs.claim_next())
+
+    def test_persistence_retry_uses_saved_analysis_even_in_new_worker(self) -> None:
+        frame_id = self._enqueue_fall_frame()
+        analyzer = Mock()
+        analysis = {"people": [], "fall": {"detected": True}}
+        analyzer.analyze.return_value = (analysis, True)
+        worker = MlWorkerService(self.flow.jobs, analyzer, Mock())
+        with patch.object(self.flow.jobs, "_clip_command", side_effect=RuntimeError("write failed")), self.assertLogs("terentiy_server.application.worker", level="ERROR"):
+            self.assertTrue(worker.process_next())
+        with self.uows() as uow:
+            self.assertIsNone(uow.events.event_for_frame(frame_id))
+            self.assertEqual(True, uow.frames.frame(frame_id).analysis["fall_detected"])
+        replacement_analyzer = Mock()
+        replacement_analyzer.analyze.side_effect = AssertionError("must not analyze twice")
+        replacement_worker = MlWorkerService(self.flow.jobs, replacement_analyzer, Mock())
+        self.assertTrue(replacement_worker.process_next())
+        replacement_analyzer.analyze.assert_not_called()
+        with self.uows() as uow:
+            event = uow.events.event_for_frame(frame_id)
+            self.assertIsNotNone(event)
+            self.assertIsNotNone(uow.commands.command_for_event(event.id))
+            self.assertEqual({"processing_state": "completed"}, uow.frames.frame(frame_id).analysis)
+            self.assertEqual(analysis, event.analysis)
 
     def _disconnect_and_reconnect(self) -> None:
         # No watchdog pass or analyzed frame between these status messages.

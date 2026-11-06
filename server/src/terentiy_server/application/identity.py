@@ -52,7 +52,7 @@ class SqlAlchemyIdentityService:
         if installation is None: raise ServiceError(401, "invalid_installation_code", "Installation code is invalid")
         household = uow.identity.household(installation.household_id)
         if household is None:
-            household = HouseholdRecord(installation.household_id, installation.household_name, utc_now()); uow.identity.save_household(household)
+            household = HouseholdRecord(installation.household_id, "", utc_now()); uow.identity.save_household(household)
         return household
 
     def _issue_token(self, uow: ServerUnitOfWork, principal_type: PrincipalType, principal_id: str) -> str:

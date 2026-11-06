@@ -27,6 +27,8 @@ from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
 from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
 from terentiy_server.application.monitoring import DetectionLossWatchdog, ZoneMonitoringProcessor
 from terentiy_server.application.notifications import MobileNotificationService
+from terentiy_server.application.frame_cleanup import FrameCleanupService
+from terentiy_server.application.service_interfaces import PeriodicService
 from terentiy_server.application.service_interfaces import AgentService, IdentityService, MlQueueService, MobileService, ZoneService
 from terentiy_server.config.settings import ServerSettings, config_path_from_environment
 from terentiy_server.diagnostics.logging_setup import configure_logging
@@ -91,13 +93,14 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     settings, engine, identity, agents, mobile, zones, notifications = build_api_components(config_path or config_path_from_environment())
     app = create_http_app(identity, agents, mobile, zones, lambda: check_database(create_session_factory(engine)), notifications)
     watchdog = DetectionLossWatchdog(lambda: SqlAlchemyUnitOfWork(create_session_factory(engine)), settings.monitoring)
+    cleanup = FrameCleanupService(lambda: SqlAlchemyUnitOfWork(create_session_factory(engine)), FileSystemMediaStorage(settings.storage.root_directory), settings.frame_cleanup)
     app.state.settings = settings
     app.state.engine = engine
 
     @app.on_event("shutdown")
     async def dispose_engine() -> None:
         app.state.monitoring_stop.set()
-        await app.state.monitoring_task
+        await asyncio.gather(app.state.monitoring_task, app.state.cleanup_task)
         LOGGER.info("HTTP API stopping")
         engine.dispose()
 
@@ -105,19 +108,20 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     async def log_startup() -> None:
         app.state.monitoring_stop = asyncio.Event()
         app.state.monitoring_task = asyncio.create_task(_watch_cameras(watchdog, app.state.monitoring_stop))
+        app.state.cleanup_task = asyncio.create_task(_watch_cameras(cleanup, app.state.monitoring_stop, settings.frame_cleanup.interval_seconds))
         LOGGER.info("HTTP API started | host=%s | port=%s", settings.http.host, settings.http.port)
 
     return app
 
 
-async def _watch_cameras(watchdog: DetectionLossWatchdog, stop: asyncio.Event) -> None:
+async def _watch_cameras(watchdog: PeriodicService, stop: asyncio.Event, interval: float = 1) -> None:
     while not stop.is_set():
         try:
             await asyncio.to_thread(watchdog.tick)
         except Exception:
             LOGGER.exception("Camera monitoring watchdog failed; retrying")
         with suppress(TimeoutError):
-            await asyncio.wait_for(stop.wait(), timeout=1)
+            await asyncio.wait_for(stop.wait(), timeout=interval)
 
 
 def run(config_path: str | Path | None = None) -> None:

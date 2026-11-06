@@ -108,6 +108,16 @@ class DatabaseConfig:
     url: str
     pool_size: int
     max_overflow: int
+    lock_timeout_seconds: float = 2
+    statement_timeout_seconds: float = 10
+    connect_timeout_seconds: int = 5
+
+    def __post_init__(self) -> None:
+        for value in (self.lock_timeout_seconds, self.statement_timeout_seconds, self.connect_timeout_seconds):
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise ValueError("database timeouts must be positive and finite")
+        if type(self.connect_timeout_seconds) is not int:
+            raise ValueError("database.connect_timeout_seconds must be an integer")
 
 
 @dataclass(frozen=True)
@@ -218,6 +228,20 @@ class MonitoringConfig:
 
 
 @dataclass(frozen=True)
+class FrameCleanupConfig:
+    retention_seconds: float = 60
+    interval_seconds: float = 5
+    batch_size: int = 200
+
+    def __post_init__(self) -> None:
+        for value in (self.retention_seconds, self.interval_seconds):
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError("frame_cleanup timeouts must be positive and finite")
+        if type(self.batch_size) is not int or self.batch_size <= 0:
+            raise ValueError("frame_cleanup.batch_size must be a positive integer")
+
+
+@dataclass(frozen=True)
 class ServerSettings:
     """Полная неизменяемая конфигурация одного запуска server-процесса."""
     logging: LoggingConfig
@@ -232,6 +256,7 @@ class ServerSettings:
     clips: ClipCommandConfig
     zones: ZoneBindingConfig
     monitoring: MonitoringConfig = MonitoringConfig()
+    frame_cleanup: FrameCleanupConfig = FrameCleanupConfig()
 
     @classmethod
     def from_file(cls, path: str | Path) -> ServerSettings:
@@ -324,6 +349,9 @@ class ServerSettings:
                 url=database_url,
                 pool_size=int(_positive(int(database.get("pool_size", 5)), "database.pool_size")),
                 max_overflow=int(_positive(int(database.get("max_overflow", 10)), "database.max_overflow", zero_allowed=True)),
+                lock_timeout_seconds=database.get("lock_timeout_seconds", 2),
+                statement_timeout_seconds=database.get("statement_timeout_seconds", 10),
+                connect_timeout_seconds=database.get("connect_timeout_seconds", 5),
             ),
             storage=StorageConfig(root_directory=_path(config_path, str(storage["root_directory"]))),
             security=SecurityConfig(token_pepper=str(security["token_pepper"])),
@@ -380,6 +408,7 @@ class ServerSettings:
                 after_seconds=float(_positive(float(clips.get("after_seconds", 15)), "clips.after_seconds", zero_allowed=True)),
             ),
             monitoring=MonitoringConfig(**data.get("monitoring", {})),
+            frame_cleanup=FrameCleanupConfig(**data.get("frame_cleanup", {})),
             zones=ZoneBindingConfig(
                 max_zones_per_camera=int(_positive(int(zones.get("max_zones_per_camera", 10)), "zones.max_zones_per_camera")),
                 required_observations=int(_positive(int(zones.get("required_observations", 6)), "zones.required_observations")),
@@ -391,6 +420,8 @@ class ServerSettings:
         # исходное поле, а не промежуточную переменную конструктора dataclass.
         if not settings.security.token_pepper:
             raise ValueError("security.token_pepper must not be empty")
+        if settings.frame_cleanup.retention_seconds < settings.http.agent_offline_after_seconds:
+            raise ValueError("frame_cleanup.retention_seconds must cover server.agent_offline_after_seconds")
         if not settings.zones.evaluator_version:
             raise ValueError("zones.evaluator_version must not be empty")
         if not 0 <= settings.ml.person.confidence_threshold <= 1:

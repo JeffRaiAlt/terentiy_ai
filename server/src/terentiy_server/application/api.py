@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
@@ -17,6 +18,9 @@ from pydantic import BaseModel, Field
 
 from terentiy_server.domain.types import PrincipalType
 from terentiy_server.application.common import ServiceError, parse_multipart_metadata
+from terentiy_server.application.common import RetryableDatabaseError
+from terentiy_server.application.common import parse_uuid
+from terentiy_server.diagnostics.frame_context import frame_context
 from terentiy_server.application.service_interfaces import AgentService, IdentityService, MobileService, NotificationService, ZoneService
 
 
@@ -65,6 +69,10 @@ def create_http_app(
     """
     app = FastAPI(title="Terentiy Server API", version="1.0.0")
     bearer = HTTPBearer(auto_error=False)
+
+    @app.exception_handler(RetryableDatabaseError)
+    async def database_busy_handler(_request: Request, _error: RetryableDatabaseError) -> JSONResponse:
+        return JSONResponse(status_code=503, headers={"Retry-After": "1"}, content={"code": "database_busy", "message": "Temporary database failure; retry the request"})
 
     @app.exception_handler(ServiceError)
     async def service_error_handler(_request: Request, error: ServiceError) -> JSONResponse:
@@ -158,8 +166,19 @@ def create_http_app(
     ) -> dict[str, Any]:
         # Binary multipart и JSON metadata разделены сознательно: JPEG не
         # кодируется base64 и не расходует память на лишнюю копию JSON.
-        content = await read_limited(image, agents.http.max_frame_size_mb, "frame")
-        return agents.ingest_frame(agent_id, parse_multipart_metadata(metadata), content)
+        parsed = parse_multipart_metadata(metadata)
+        frame_id = parse_uuid(parsed.get("frame_id"), "frame_id")
+        with frame_context(frame_id):
+            logger = logging.getLogger(__name__)
+            logger.info("Frame upload reading | frame_id=%s | agent_id=%s", frame_id, agent_id)
+            try:
+                content = await read_limited(image, agents.http.max_frame_size_mb, "frame")
+                result = agents.ingest_frame(agent_id, parsed, content)
+            except Exception:
+                logger.exception("Frame upload failed | frame_id=%s | agent_id=%s", frame_id, agent_id)
+                raise
+            logger.info("Frame accepted | frame_id=%s | job_id=%s | idempotent=%s", frame_id, result["job_id"], result["idempotent"])
+            return result
 
     @app.get("/api/v1/agents/{agent_id}/commands")
     def poll_commands(

@@ -96,6 +96,8 @@ class SqlAlchemyZoneRepository:
         self.session.merge(ZoneBindingSession(id=record.id, zone_id=record.zone_id, zone_version=record.zone_version, state=record.state, started_at=record.started_at, expires_at=record.expires_at, required_observations=record.required_observations, accepted_observations=record.accepted_observations, last_frame_captured_at=record.last_frame_captured_at, last_observation_json=record.last_observation, saw_frame=record.saw_frame, saw_person=record.saw_person, saw_support_point=record.saw_support_point, binding_id=record.binding_id, failure_code=record.failure_code, failure_message=record.failure_message, finished_at=record.finished_at))
 
     def delete_zone_binding(self, zone_id: str) -> None:
+        # Redrawing invalidates the whole binding history for this zone.
+        self.session.execute(delete(ZoneBindingSession).where(ZoneBindingSession.zone_id == zone_id))
         self.session.execute(delete(ZoneBinding).where(ZoneBinding.zone_id == zone_id))
 
     def binding(self, binding_id: str) -> BindingRecord | None:

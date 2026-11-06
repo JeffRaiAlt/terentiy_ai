@@ -128,6 +128,11 @@ def _refresh_binding_state(zones: ZoneRepository, zone: ZoneRecord, now: datetim
     return zone
 
 
+def expire_camera_bindings(zones: ZoneRepository, agent_id: str, camera_id: str, now: datetime) -> None:
+    for zone in zones.camera_zones(agent_id, camera_id):
+        _refresh_binding_state(zones, zone, now)
+
+
 class SqlAlchemyZoneFrameService:
     """Изменяет binding-сессии через репозиторий текущей worker-транзакции."""
 
@@ -149,6 +154,8 @@ class SqlAlchemyZoneFrameService:
                 continue
             if zone is None or zone.version != item.zone_version:
                 zones.save_binding_session(replace(item, state="failed", failure_code="zone_version_changed", failure_message="Zone changed while the binding session was active", finished_at=now))
+                if zone is not None:
+                    _refresh_binding_state(zones, zone, now)
                 continue
             item = replace(item, saw_frame=True, last_frame_captured_at=frame.captured_at)
             saw_person, candidates = support_points(analysis, frame.width, frame.height)
@@ -211,6 +218,7 @@ class SqlAlchemyZoneService:
     def list_zones(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, list[dict[str, Any]]]:
         with self.uows() as uow:
             self._camera(uow, mobile_id, agent_id, camera_id)
+            uow.monitoring.lock_camera(agent_id)
             now = utc_now()
             return {"items": [self._zone_json(uow.zones, _refresh_binding_state(uow.zones, zone, now)) for zone in uow.zones.camera_zones(agent_id, camera_id)]}
 
@@ -229,6 +237,7 @@ class SqlAlchemyZoneService:
         rules = _rules(body.get("rules", []), zone_id, [])
         with self.uows() as uow:
             self._camera(uow, mobile_id, agent_id, camera_id)
+            uow.monitoring.lock_camera(agent_id)
             if len(uow.zones.camera_zones(agent_id, camera_id)) >= self.config.max_zones_per_camera:
                 raise ServiceError(422, "zone_limit_reached", "Maximum number of zones for this camera was reached")
             frame, now = self._frame(uow, agent_id, camera_id, body["reference_frame_id"]), utc_now()

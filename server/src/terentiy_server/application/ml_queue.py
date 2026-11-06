@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+import logging
 from typing import Any
 from uuid import uuid4
 
@@ -14,6 +15,8 @@ from terentiy_server.application.monitoring_records import MonitoringEventRecord
 from terentiy_server.application.monitoring_interruptions import interrupt_observations
 from terentiy_server.config.settings import ClipCommandConfig, WorkerConfig
 from terentiy_server.domain.types import AgentCommandStatus, AgentCommandType, FallEventStatus, MlJobStatus
+
+LOGGER = logging.getLogger(__name__)
 
 
 class SqlAlchemyMlQueueService:
@@ -40,13 +43,58 @@ class SqlAlchemyMlQueueService:
         with self.uows() as uow:
             job, frame = self._owned_job(uow, item)
             uow.monitoring.lock_camera(frame.agent_id)
-            uow.frames.set_frame_analysis(frame.id, analysis)
-            uow.jobs.save_job(replace(job, status=MlJobStatus.COMPLETED, completed_at=utc_now(), error_message=None))
-            self.zone_frames.process(replace(frame, analysis=analysis), analysis, uow.zones)
-            self.monitoring.process(frame, analysis, uow)
-            if not fall_detected:
-                return {"event_id": None, "command_id": None}
-            return self._fall_event(uow, frame, analysis)
+            # Consumers receive the analysis directly; retaining a second copy
+            # on the frame is unnecessary after the primary result commits.
+            uow.frames.set_frame_analysis(frame.id, {"processing_state": "completed"})
+            uow.jobs.save_job(replace(job, status=MlJobStatus.COMPLETED, completed_at=None, error_message=None))
+            result = self._fall_event(uow, frame, analysis) if fall_detected else {"event_id": None, "command_id": None}
+        LOGGER.info("ML result committed | frame_id=%s | job_id=%s | attempt=%s | event_id=%s | command_id=%s", frame.id, item.job_id, item.attempt, result["event_id"], result["command_id"])
+        self._process_zones(frame, analysis)
+        self._mark_finished(item, frame.agent_id)
+        return result
+
+    def _mark_finished(self, item: MlWorkItem, agent_id: str) -> None:
+        try:
+            with self.uows() as uow:
+                uow.monitoring.lock_camera(agent_id)
+                job = uow.jobs.job(item.job_id)
+                if job is not None and job.status == MlJobStatus.COMPLETED and job.attempts == item.attempt:
+                    uow.jobs.save_job(replace(job, completed_at=utc_now()))
+        except Exception:
+            LOGGER.exception("Unable to finalize cleanup eligibility | frame_id=%s | job_id=%s", item.frame_id, item.job_id)
+
+    def _process_zones(self, frame: FrameRecord, analysis: dict[str, Any]) -> None:
+        try:
+            with self.uows() as uow:
+                uow.monitoring.lock_camera(frame.agent_id)
+                if not uow.jobs.worker_has_lease(frame.agent_id, self.worker_id, utc_now()):
+                    LOGGER.warning("Skipping zone processing after lease expiry | frame_id=%s", frame.id)
+                    return
+                self.zone_frames.process(replace(frame, analysis=analysis), analysis, uow.zones)
+                LOGGER.info("Binding processing completed | frame_id=%s", frame.id)
+                self.monitoring.process(frame, analysis, uow)
+            LOGGER.info("Zone processing committed | frame_id=%s", frame.id)
+        except Exception:
+            LOGGER.exception("Zone processing failed; ML result and fall are saved | frame_id=%s", frame.id)
+            try:
+                with self.uows() as uow:
+                    interrupt_observations(uow, frame.agent_id, frame.captured_at)
+            except Exception:
+                LOGGER.exception("Unable to reset zone delays | frame_id=%s", frame.id)
+
+    def analysis_result(self, item: MlWorkItem) -> tuple[dict[str, Any], bool] | None:
+        with self.uows() as uow:
+            _, frame = self._owned_job(uow, item)
+            saved = frame.analysis
+            if saved is None or saved.get("checkpoint_type") != "ml_analysis_result":
+                return None
+            return saved["analysis"], saved["fall_detected"]
+
+    def save_analysis_result(self, item: MlWorkItem, analysis: dict[str, Any], fall_detected: bool) -> None:
+        with self.uows() as uow:
+            _, frame = self._owned_job(uow, item)
+            uow.frames.set_frame_analysis(frame.id, {"checkpoint_type": "ml_analysis_result", "analysis": analysis, "fall_detected": fall_detected})
+        LOGGER.info("ML checkpoint committed | frame_id=%s | job_id=%s | attempt=%s", item.frame_id, item.job_id, item.attempt)
 
     def _fall_event(self, uow: ServerUnitOfWork, frame: FrameRecord, analysis: dict[str, Any]) -> dict[str, str | None]:
         event = uow.events.event_for_frame(frame.id)
@@ -80,17 +128,18 @@ class SqlAlchemyMlQueueService:
         ))
         return command_id
 
-    def fail(self, item: MlWorkItem, error: str) -> None:
+    def fail(self, item: MlWorkItem, error: str) -> bool:
         with self.uows() as uow:
             job, frame = self._owned_job_or_none(uow, item)
             if job is None or frame is None:
-                return
+                return False
             if job.attempts >= self.worker.max_attempts:
                 interrupt_observations(uow, frame.agent_id, frame.captured_at)
                 job = replace(job, status=MlJobStatus.FAILED, completed_at=utc_now())
             else:
                 job = replace(job, status=MlJobStatus.QUEUED)
             uow.jobs.save_job(replace(job, locked_at=None, error_message=error[:4000]))
+            return job.status == MlJobStatus.QUEUED
 
     def abandon(self, item: MlWorkItem) -> None:
         with self.uows() as uow:
@@ -101,7 +150,10 @@ class SqlAlchemyMlQueueService:
             uow.jobs.release_agent(frame.agent_id, self.worker_id)
 
     def read_media(self, item: MlWorkItem) -> bytes:
-        return self.storage.read(item.storage_key)
+        LOGGER.info("Frame media reading | frame_id=%s | job_id=%s", item.frame_id, item.job_id)
+        content = self.storage.read(item.storage_key)
+        LOGGER.info("Frame media read | frame_id=%s | job_id=%s", item.frame_id, item.job_id)
+        return content
 
     def release(self) -> None:
         with self.uows() as uow:
@@ -116,6 +168,9 @@ class SqlAlchemyMlQueueService:
     def _owned_job_or_none(self, uow: ServerUnitOfWork, item: MlWorkItem) -> tuple[MlJobRecord | None, FrameRecord | None]:
         job = uow.jobs.job(item.job_id)
         frame = uow.frames.frame(job.frame_id) if job else None
+        if frame is not None:
+            uow.monitoring.lock_camera(frame.agent_id)
+            job = uow.jobs.job(item.job_id)
         if job is None or frame is None or job.status != MlJobStatus.RUNNING or job.attempts != item.attempt or not uow.jobs.worker_has_lease(frame.agent_id, self.worker_id, utc_now()):
             return None, None
         return job, frame

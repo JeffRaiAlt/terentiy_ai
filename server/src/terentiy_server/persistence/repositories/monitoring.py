@@ -30,6 +30,9 @@ class SqlAlchemyMonitoringRepository:
         row = self.session.get(CameraMonitoringState, agent_id)
         return deepcopy(row.state_json) if row else {}
 
+    def try_lock_camera(self, agent_id: str) -> bool:
+        return self.session.scalar(select(Agent.id).where(Agent.id == agent_id).with_for_update(skip_locked=True)) is not None
+
     def save_camera_state(self, agent_id: str, state: dict[str, Any]) -> None:
         self.session.merge(CameraMonitoringState(agent_id=agent_id, state_json=state))
 

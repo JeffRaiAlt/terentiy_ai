@@ -21,6 +21,11 @@ def create_database_engine(config: DatabaseConfig) -> Engine:
         pool_pre_ping=True,
         pool_size=config.pool_size,
         max_overflow=config.max_overflow,
+        pool_timeout=config.connect_timeout_seconds,
+        connect_args={
+            "connect_timeout": config.connect_timeout_seconds,
+            "options": f"-c lock_timeout={max(1, int(config.lock_timeout_seconds * 1000))} -c statement_timeout={max(1, int(config.statement_timeout_seconds * 1000))}",
+        },
     )
 
 

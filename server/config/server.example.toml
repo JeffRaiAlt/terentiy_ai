@@ -40,6 +40,9 @@ url = "${TERENTIY_DATABASE_URL}"
 # Базовое число соединений SQLAlchemy в пуле и допустимое число временных сверх него.
 pool_size = 5
 max_overflow = 10
+lock_timeout_seconds = 2
+statement_timeout_seconds = 10
+connect_timeout_seconds = 5
 
 [storage]
 # Корень постоянного хранилища медиа; в Docker это volume, смонтированный в /var/terentiy-media.
@@ -144,3 +147,9 @@ detection_loss_timeout_seconds = 20
 zone_boundary_margin_percent = 3.0
 # Максимальный возраст результата/разрыв наблюдений; после него задержка сбрасывается.
 observation_timeout_seconds = 30.0
+
+[frame_cleanup]
+# Обычные обработанные кадры; опорные кадры, последний кадр и тревоги сохраняются.
+retention_seconds = 60
+interval_seconds = 5
+batch_size = 200

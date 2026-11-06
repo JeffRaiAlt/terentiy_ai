@@ -27,7 +27,7 @@ class SqlAlchemyFrameRepository:
         return _frame(row) if row else None
 
     def latest_frame(self, agent_id: str, camera_id: str) -> FrameRecord | None:
-        row = self.session.scalar(select(CapturedFrame).where(CapturedFrame.agent_id == agent_id, CapturedFrame.camera_id == camera_id).order_by(CapturedFrame.captured_at.desc()).limit(1))
+        row = self.session.scalar(select(CapturedFrame).where(CapturedFrame.agent_id == agent_id, CapturedFrame.camera_id == camera_id).order_by(CapturedFrame.captured_at.desc(), CapturedFrame.received_at.desc(), CapturedFrame.id.desc()).limit(1))
         return _frame(row) if row else None
 
     def save_media(self, record: MediaRecord) -> None:

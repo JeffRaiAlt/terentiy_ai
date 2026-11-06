@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from terentiy_server.application.service_interfaces import MlDiagnosticService
+from terentiy_server.diagnostics.frame_context import current_frame_id
 
 
 LOGGER = logging.getLogger(__name__)
@@ -54,6 +55,8 @@ class JsonlMlDiagnosticSink(MlDiagnosticService):
             "worker_id": self.worker_id,
             **payload,
         }
+        if "frame_id" not in record and current_frame_id() is not None:
+            record["frame_id"] = current_frame_id()
         try:
             directory = self.root_directory / recorded_at.strftime("%Y-%m-%d")
             directory.mkdir(parents=True, exist_ok=True)
@@ -64,4 +67,4 @@ class JsonlMlDiagnosticSink(MlDiagnosticService):
         except OSError:
             # Диагностика не должна остановить worker или превратить успешную
             # обработку в повторную задачу при временной проблеме диска.
-            LOGGER.exception("ML diagnostic JSONL write failed | event_type=%s", event_type)
+            LOGGER.exception("ML diagnostic JSONL write failed | event_type=%s | frame_id=%s", event_type, record.get("frame_id", "-"), extra={"frame_id": record.get("frame_id", "-")})

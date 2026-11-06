@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import logging
 from dataclasses import replace
 from typing import Any
 from uuid import uuid4
@@ -51,6 +52,7 @@ class SqlAlchemyAgentService:
                 agent = self._agent(uow, agent_id)
                 if agent.camera_id != camera_id: raise ServiceError(422, "invalid_frame", "camera_id does not belong to this agent")
                 media_id, job_id = str(uuid4()), str(uuid4()); stored = self.storage.put(media_id, MediaKind.FRAME, ".jpg", content); stored_key = stored.storage_key; now = utc_now()
+                logging.getLogger(__name__).info("Frame media stored | frame_id=%s | media_id=%s | job_id=%s", frame_id, media_id, job_id)
                 uow.frames.save_media(MediaRecord(media_id, agent_id, MediaKind.FRAME, stored.storage_key, "image/jpeg", stored.byte_size, stored.sha256, captured_at, {"frame_id": frame_id, "camera_id": camera_id, "width": width, "height": height, **source}, now))
                 uow.frames.save_frame(FrameRecord(frame_id, agent_id, media_id, camera_id, captured_at, now, width, height, None)); uow.jobs.save_job(MlJobRecord(job_id, frame_id, MlJobStatus.QUEUED, 0, None, None, now, None))
                 return {"frame_id": frame_id, "job_id": job_id, "status": "accepted", "idempotent": False}

@@ -1,0 +1,9 @@
+from datetime import datetime
+from typing import Protocol
+from terentiy_server.application.repositories import MediaRecord
+
+
+class CleanupRepository(Protocol):
+    def remove_ordinary_frames(self, agent_id: str, camera_id: str, cutoff: datetime, limit: int) -> None: ...
+    def orphan_frame_media(self, agent_id: str, limit: int) -> list[MediaRecord]: ...
+    def remove_orphan_media(self, media_id: str) -> None: ...
