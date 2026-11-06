@@ -12,6 +12,114 @@ info:
     рисует контур и показывает возвращённый маркер. Периферийный агент продолжает
     публиковать кадры по своему существующему протоколу; этот контракт его не
     изменяет.
+
+    Правила серверной обработки наблюдений и доставки событий:
+
+    1. Потеря детекции — отдельный глобальный контроль, не правило зоны.
+       Настраиваемый порог detection_loss_timeout_seconds (по умолчанию 20 секунд)
+       задаёт длительность
+       отсутствия детекции человека, после которой нужно уведомить мобильное
+       приложение. Область контроля — каждая камера отдельно,
+       с общим для системы порогом; отсутствие человека только в одной зоне
+       не означает потерю детекции. Порог — положительное целое число секунд.
+       Глобальные настройки задаются в секции [monitoring] серверного TOML.
+       TODO(detection-loss): вернуться к модели потери детекции, области контроля,
+       началу отсчёта при запуске, повторным уведомлениям и восстановлению.
+
+    2. Для границы зоны используется пространственный
+       гистерезис без дополнительной временной задержки. Первое обнаружение
+       опорной точки внутри исходного полигона подтверждает занятость.
+       Пока зона занята и люди обнаружены, считать её пустой только когда все
+       наблюдаемые опорные точки находятся снаружи дальше защитного отступа.
+       Свежий успешно обработанный кадр без людей подтверждает пустую зону.
+       В полосе между исходной
+       границей и внешним порогом сохранять прежнее состояние. Отступ задаётся
+       общей настройкой zone_boundary_margin_percent, по умолчанию 3% меньшей
+       стороны прямоугольника, охватывающего полигон зоны и параллельного осям
+       изображения. Размеры прямоугольника рассчитываются в пикселях:
+       ширина = (max_x - min_x) * ширина изображения,
+       высота = (max_y - min_y) * высота изображения.
+       Отступ = min(ширина, высота) * zone_boundary_margin_percent / 100.
+       Значение настройки — число от 0 до 100 процентов; 0 отключает защитную
+       полосу. Например, для зоны размером 400x200 пикселей отступ 3% равен
+       6 пикселям наружу от границы полигона. Расстояние до границы считать
+       в пикселях, а не в нормализованных координатах.
+       Гистерезис не меняет полигон разметки и не добавляет задержку
+       к hold_seconds: при 0 первая детекция внутри срабатывает сразу.
+       Отсутствие результата обработки не считать пересечением внешнего порога.
+
+    3. Отключение камеры или отсутствие свежего результата обработки означают
+       неизвестное состояние и сбрасывают накопленную задержку срабатывания зоны.
+       Сообщение агента об отключении сбрасывает задержку немедленно, без ожидания
+       фонового контроля. Окончательная ошибка ML-обработки кадра после исчерпания
+       попыток тоже сбрасывает задержку. Кадры, захваченные до разрыва наблюдения,
+       не начинают новый отсчёт; уже выданная тревога о занятости не повторяется.
+       Свежий успешно обработанный кадр без людей означает пустую зону,
+       допускает exit после занятого состояния и запускает или продолжает
+       отдельный контроль отсутствия детекции с порогом 20 секунд по умолчанию.
+       Для exit с hold_seconds больше 0 пустота подтверждается последующими
+       свежими обработанными кадрами. Время отсутствия
+       наблюдений не засчитывается в hold_seconds; после восстановления
+       отсчёт начинается с первого нового подходящего обнаружения.
+       Отсутствие наблюдений само по себе не является подтверждением exit.
+       TODO(camera-loss): вернуться к различению отсутствия человека, пропуска
+       детекции, отсутствия надёжной опорной точки, остановки обработки и
+       отключения камеры; уточнить восстановление состояния и взаимодействие
+       уведомления о потере детекции с предупреждением camera_unavailable.
+
+    4. Одновременное срабатывание нескольких правил одной зоны создаёт одно
+       событие. Одновременно — на одном обработанном кадре. Первое сработавшее
+       правило занятости создаёт событие; остальные правила занятости не создают
+       новых событий в том же эпизоде. После тревоги о занятой зоне новых тревог о занятости нет до
+       подтверждённого освобождения и нового занятия зоны. Техническая повторная
+       доставка уже созданного события не является новой тревогой.
+       TODO(zone-repeat-alerts): пересмотреть необходимость периодических
+       напоминаний, пока выбран вариант без повторных тревог о той же занятости.
+
+    5. После перезапуска обработчика занятость зоны и накопленные таймеры
+       не восстанавливаются: наблюдение включённых зон начинается заново
+       с первого нового наблюдения. Настройки и признак enabled сохраняются.
+       Человек, уже находящийся внутри, обрабатывается как при включении.
+       TODO(zone-restart): вернуться к восстановлению занятости и таймеров.
+       Сохранённые события и неподтверждённые доставки при этом не теряются.
+
+    6. События зон оформляются по аналогии с событиями падения. Дополнительно
+       сохраняются zone_id, zone_name (название на момент события) и triggered_at.
+       triggered_at — время кадра, на котором выполнено условие hold_seconds;
+       при hold_seconds 0 — время первой подходящей детекции.
+       event_id генерируется один раз при фиксации события и сохраняется вместе
+       с ним. Повторная доставка использует тот же event_id и те же данные.
+
+    7. Получатель — авторизованное мобильное приложение соответствующего
+       домохозяйства. Мобильное приложение подтверждает получение по event_id
+       после надёжного локального сохранения события. До подтверждения сервер
+       повторяет доставку; после сохранения подтверждения прекращает дальнейшие
+       попытки для этого получателя. Подтверждение получения не означает, что
+       пользователь прочитал уведомление. Повторное подтверждение идемпотентно.
+       Мобильное приложение исключает дубли по event_id, в том числе при потере
+       подтверждения или доставке уже отправленной копии после подтверждения.
+       Состояние подтверждения хранится отдельно для каждого мобильного получателя.
+       Доставка — опрос серверного API мобильным приложением: приложение
+       запрашивает неподтверждённые для него события через GET /api/v1/mobile/events
+       и отдельным запросом POST /api/v1/mobile/events/{event_id}/acknowledgement
+       подтверждает сохранённые по event_id. До подтверждения событие снова
+       доступно при последующих опросах; после подтверждения исключается из
+       выдачи этому получателю. Сервер проверяет принадлежность события
+       домохозяйству получателя. Рекомендуемый интервал опроса — 5 секунд;
+       неподтверждённые доставки переживают перезапуск.
+
+    8. Расписание ограничивает эпизод наблюдения. При окончании интервала
+       накопленная задержка сбрасывается. В начале следующего интервала
+       наблюдение начинается заново; человек, уже находящийся внутри,
+       обрабатывается штатно, отсчёт начинается с первого нового обнаружения.
+
+    9. Время наблюдений и задержек определяется captured_at. Повторные кадры
+       и кадры с captured_at не новее последнего учтённого кадра этой камеры
+       не меняют состояние зон, таймеры и не создают новых событий.
+       monitoring.observation_timeout_seconds (по умолчанию 30 секунд) задаёт
+       максимальный возраст кадра и допустимый разрыв наблюдений. Превышение
+       сбрасывает задержки; устаревшие кадры не создают событий зон. Контроль
+       отсутствия детекции работает независимо от потока кадров, раз в секунду.
 servers:
   - url: http://127.0.0.1:8080
     description: Локальная разработка или сервер в домашней сети.
@@ -26,7 +134,57 @@ tags:
     description: Зоны
   - name: Media
     description: Медиафайлы
+  - name: Notifications
+    description: События и подтверждение получения мобильным устройством
 paths:
+  /api/v1/mobile/events:
+    get:
+      tags: [Notifications]
+      operationId: listPendingMobileEvents
+      summary: Получить неподтверждённые события
+      description: |
+        Возвращает события домохозяйства, ещё не подтверждённые этим мобильным
+        устройством. События упорядочены по triggered_at и event_id. Опрос не
+        подтверждает получение: до отдельного подтверждения события повторяются.
+        При достижении limit подтвердите сохранённую порцию и запросите следующую.
+        Новое мобильное устройство получает всю сохранённую неподтверждённую им историю.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        '200':
+          description: Неподтверждённые события этого мобильного устройства.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MobileEventList' }
+        '401': { $ref: '#/components/responses/ServiceError' }
+        '422': { $ref: '#/components/responses/ServiceError' }
+
+  /api/v1/mobile/events/{event_id}/acknowledgement:
+    post:
+      tags: [Notifications]
+      operationId: acknowledgeMobileEvent
+      summary: Подтвердить сохранение события мобильным устройством
+      description: |
+        Тело не требуется. Подтверждение идемпотентно, относится только к текущему
+        мобильному устройству и исключает событие из последующих выдач ему.
+        Чужое или неизвестное событие — 404. Это не подтверждение прочтения человеком.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: event_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: 'Получение подтверждено, в том числе повторно.' }
+        '401': { $ref: '#/components/responses/ServiceError' }
+        '404': { $ref: '#/components/responses/ServiceError' }
+        '422': { $ref: '#/components/responses/ServiceError' }
   /health:
     get:
       tags: [Diagnostics]
@@ -224,11 +382,10 @@ paths:
       tags: [Zones]
       summary: Создать зону перед дверью без привязки
       description: |
-        Создаёт полигон на полу, его опорный кадр, переключатель и условия
-        тревоги. Новая зона имеет состояние draft и не даёт результатов
-        наблюдения до перехода сессии привязки в bound. Полигон задан
-        в нормализованных координатах reference_frame_id. Без enabled зона
-        включена; без rules получает одно правило: тревога при входе, всегда.
+        Создаёт полигон на полу и его опорный кадр. Новая зона имеет состояние
+        draft и enabled: false. Проверка привязки сама наблюдение не включает.
+        После привязки наблюдение включается отдельным запросом monitoring/enable
+        с настройками правил. Полигон задан в координатах reference_frame_id.
       operationId: createZone
       security: [{ bearerAuth: [] }]
       parameters:
@@ -277,8 +434,9 @@ paths:
       description: |
         Полная перерисовка. Требуется текущая версия. Изменение полигона или
         опорного кадра аннулирует привязку и переводит зону в draft; затем
-        клиент запускает новую сессию привязки. Переключатель и правила этим
-        методом не меняются — для них и для частичной правки служит PATCH.
+        клиент запускает новую сессию привязки. Правила этим
+        методом не меняются. Перерисовка выключает наблюдение. Для включения
+        и отключения служат monitoring/enable и monitoring/disable.
       operationId: updateZone
       security: [{ bearerAuth: [] }]
       parameters:
@@ -316,9 +474,13 @@ paths:
         привязку и переводит зону в draft; во время сессии привязки —
         409 zone_binding_in_progress.
 
-        name, enabled и rules привязку и version не меняют и допустимы во
-        время сессии привязки. rules заменяет список правил целиком; rule_id
+        name и rules привязку и version не меняют и допустимы во
+        время сессии привязки. Правила редактируются только при выключенном
+        наблюдении, иначе 409 zone_monitoring_enabled. rules заменяет список правил целиком; rule_id
         прежнего правила сохраняет его идентификатор.
+
+        enabled этим запросом не меняется. Для включения и отключения служат
+        monitoring/enable и monitoring/disable. Перерисовка выключает наблюдение.
 
         Любое изменение увеличивает revision. Тело только с revision ничего
         не меняет и возвращает зону.
@@ -342,7 +504,7 @@ paths:
         '401': { $ref: '#/components/responses/ServiceError' }
         '404': { $ref: '#/components/responses/ServiceError' }
         '409':
-          description: zone_revision_conflict или zone_binding_in_progress.
+          description: zone_revision_conflict, zone_binding_in_progress или zone_monitoring_enabled.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -451,6 +613,78 @@ paths:
         '401': { $ref: '#/components/responses/ServiceError' }
         '404': { $ref: '#/components/responses/ServiceError' }
 
+  /api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/monitoring/enable:
+    post:
+      tags: [Zones]
+      summary: Включить наблюдение зоны с настройками
+      operationId: enableZoneMonitoring
+      description: |
+        Требуются state bound и текущий revision. Атомарно сохраняет правила
+        и включает наблюдение; увеличивает revision, устанавливает enabled_at.
+        rules заменяет настройки целиком. Без rules — вход, круглосуточно,
+        hold_seconds 0. Пустой список запрещён. Уже включённая зона — 409.
+
+        Событие относится к занятости всей зоны, а не к отдельному человеку.
+        enter — зона стала занятой, exit — стала пустой. Человек, уже находящийся
+        внутри при включении, обрабатывается штатно: первая детекция после
+        включения начинает отсчёт hold_seconds. При 0 срабатывает первая детекция.
+        Детекции до enabled_at не учитываются. Повторное включение после
+        отключения начинает новый отсчёт. Доставка уведомлений описывается отдельно.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/CameraId'
+        - $ref: '#/components/parameters/ZoneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ZoneMonitoringEnableRequest' }
+      responses:
+        '200':
+          description: Зона с включённым наблюдением.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Zone' }
+        '401': { $ref: '#/components/responses/ServiceError' }
+        '404': { $ref: '#/components/responses/ServiceError' }
+        '409':
+          description: zone_revision_conflict, zone_not_bound или zone_monitoring_enabled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ServiceError' }
+
+  /api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/monitoring/disable:
+    post:
+      tags: [Zones]
+      summary: Отключить наблюдение зоны
+      operationId: disableZoneMonitoring
+      description: |
+        Требуется текущий revision. Выключает наблюдение, очищает enabled_at,
+        увеличивает revision. Разметка, привязка и настройки сохраняются.
+        Для уже выключенной зоны возвращает её без изменения revision.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/CameraId'
+        - $ref: '#/components/parameters/ZoneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ZoneMonitoringDisableRequest' }
+      responses:
+        '200':
+          description: Зона с выключенным наблюдением.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Zone' }
+        '401': { $ref: '#/components/responses/ServiceError' }
+        '404': { $ref: '#/components/responses/ServiceError' }
+        '409': { $ref: '#/components/responses/ServiceError' }
+        '422': { $ref: '#/components/responses/ServiceError' }
+
   /api/v1/media/{media_id}:
     get:
       tags: [Media]
@@ -508,6 +742,68 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
   schemas:
+    MobileEventList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/ZoneEvent'
+              - $ref: '#/components/schemas/DetectionLostEvent'
+              - $ref: '#/components/schemas/FallNotificationEvent'
+    MobileEventBase:
+      type: object
+      required: [event_id, type, agent_id, camera_id, triggered_at]
+      properties:
+        event_id: { type: string, format: uuid }
+        type: { type: string, enum: [zone, detection_lost, fall] }
+        agent_id: { type: string, format: uuid }
+        camera_id: { type: string }
+        triggered_at: { type: string, format: date-time }
+    ZoneEvent:
+      allOf:
+        - $ref: '#/components/schemas/MobileEventBase'
+        - type: object
+          required: [zone_id, zone_name, trigger, rule_ids, frame_id, frame_media_id]
+          properties:
+            type: { const: zone }
+            zone_id: { type: string, format: uuid }
+            zone_name:
+              type: string
+              description: Название зоны на момент события; сохраняется после переименования или удаления зоны.
+            trigger: { $ref: '#/components/schemas/ZoneRuleTrigger' }
+            rule_ids:
+              type: array
+              minItems: 1
+              items: { type: string, format: uuid }
+            frame_id: { type: string, format: uuid }
+            frame_media_id: { type: string, format: uuid }
+    DetectionLostEvent:
+      allOf:
+        - $ref: '#/components/schemas/MobileEventBase'
+        - type: object
+          required: [timeout_seconds]
+          properties:
+            type: { const: detection_lost }
+            timeout_seconds: { type: integer, minimum: 1 }
+      description: |
+        Одно событие на эпизод отсутствия детекции по всей камере, независимо
+        от включённых зон. triggered_at — момент достижения порога по серверному
+        времени. Новый эпизод возможен после восстановления детекции человека.
+        До первого кадра отсчёт начинается при первом проходе контроля камеры.
+        TODO(detection-loss) — пересмотреть модель отсутствия детекции.
+    FallNotificationEvent:
+      allOf:
+        - $ref: '#/components/schemas/MobileEventBase'
+        - type: object
+          required: [frame_id, frame_media_id]
+          properties:
+            type: { const: fall }
+            frame_id: { type: string, format: uuid }
+            frame_media_id: { type: string, format: uuid }
+      description: event_id совпадает с идентификатором сохранённого события падения.
     Health:
       type: object
       required: [status, checked_at, issues]
@@ -637,15 +933,29 @@ components:
           type: string
           format: uuid
           description: Неизменяемый кадр, полученный через current-frame до начала разметки.
-        enabled:
-          type: boolean
-          default: true
-          description: Переключатель зоны. Выключенная зона хранится, но тревог не даёт.
         rules:
           type: array
           maxItems: 5
           items: { $ref: '#/components/schemas/ZoneRuleRequest' }
-          description: Условия тревоги. Без поля — одно правило «вход, всегда»; пустой список — тревог нет.
+          description: Предварительные настройки. Без поля — пустой список; наблюдение выключено. При включении настройки передаются заново.
+    ZoneMonitoringDisableRequest:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: { type: integer, minimum: 1 }
+    ZoneMonitoringEnableRequest:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        rules:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items: { $ref: '#/components/schemas/ZoneRuleRequest' }
+          description: Полные настройки включения. Без поля — вход, круглосуточно, без задержки.
     ZonePatchRequest:
       type: object
       additionalProperties: false
@@ -661,7 +971,6 @@ components:
           type: string
           format: uuid
           description: Текущий кадр камеры; только вместе с polygon.
-        enabled: { type: boolean }
         rules:
           type: array
           maxItems: 5
@@ -677,20 +986,37 @@ components:
         rule_id:
           type: string
           format: uuid
-          description: Только в PATCH — сохранить идентификатор существующего правила этой зоны.
+          description: В PATCH и monitoring/enable — сохранить идентификатор существующего правила этой зоны. Без rule_id создаётся новый идентификатор.
         trigger: { $ref: '#/components/schemas/ZoneRuleTrigger' }
-        schedule: { $ref: '#/components/schemas/ZoneSchedule' }
+        hold_seconds: { $ref: '#/components/schemas/ZoneHoldSeconds' }
+        schedule:
+          description: Нет поля или null — правило действует круглосуточно. При замене существующего правила оба варианта снимают прежнее расписание.
+          oneOf:
+            - $ref: '#/components/schemas/ZoneSchedule'
+            - type: 'null'
     ZoneRule:
       type: object
-      required: [rule_id, trigger]
+      required: [rule_id, trigger, hold_seconds]
       properties:
         rule_id: { type: string, format: uuid }
         trigger: { $ref: '#/components/schemas/ZoneRuleTrigger' }
+        hold_seconds: { $ref: '#/components/schemas/ZoneHoldSeconds' }
         schedule: { $ref: '#/components/schemas/ZoneSchedule' }
+    ZoneHoldSeconds:
+      type: integer
+      minimum: 0
+      maximum: 2147483647
+      default: 0
+      description: |
+        Время подтверждения состояния в секундах. Для enter требуется непрерывное
+        обнаружение хотя бы одного человека в зоне; для exit — пустая зона
+        после занятой. Противоположное состояние сбрасывает отсчёт.
+        0 — первая детекция соответствующего состояния. Отсчёт по времени кадров,
+        от первого наблюдения после включения в действующем расписании.
     ZoneRuleTrigger:
       type: string
       enum: [enter, exit]
-      description: enter — человек вошёл в зону; exit — человек вышел из зоны.
+      description: enter — зона стала занятой (хотя бы один человек); exit — зона стала пустой (вышел последний человек). Событие относится ко всей зоне.
     ZoneSchedule:
       type: object
       additionalProperties: false
@@ -720,7 +1046,7 @@ components:
         version: { type: integer, minimum: 1 }
     Zone:
       type: object
-      required: [zone_id, agent_id, camera_id, name, polygon, reference_frame_id, reference_media_id, state, version, revision, enabled, rules, created_at, updated_at]
+      required: [zone_id, agent_id, camera_id, name, polygon, reference_frame_id, reference_media_id, state, version, revision, enabled, enabled_at, rules, created_at, updated_at]
       properties:
         zone_id: { type: string, format: uuid }
         agent_id: { type: string, format: uuid }
@@ -741,6 +1067,10 @@ components:
           minimum: 1
           description: Номер правки; меняется при любом изменении зоны. Передаётся в PATCH.
         enabled: { type: boolean }
+        enabled_at:
+          type: [string, 'null']
+          format: date-time
+          description: Начало текущего наблюдения; null при выключенном наблюдении.
         rules:
           type: array
           items: { $ref: '#/components/schemas/ZoneRule' }

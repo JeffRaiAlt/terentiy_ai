@@ -34,16 +34,22 @@ tracking_iou_threshold = 0.2
 fall_cooldown_seconds = 10
 
 [ml.person]
-# Провайдер детектора людей: ultralytics или rtmdet.
-provider = "rtmdet"
+# Провайдер: ultralytics, rtmdet, dfine или rfdetr_large.
+# При переключении меняйте вместе provider, weights и image_size:
+# ultralytics: ../../../../server/models/yolo26l.pt, 640
+# rtmdet: ../../../../server/models/rtmdet-m-person.onnx, 640
+# dfine: ../../../../server/models/dfine_m_coco.onnx, 640
+# rfdetr_large: ../../../../server/models/rf-detr-large-2026.pth, 704
+provider = "rfdetr_large"
 # Путь к тем же весам, что использует production server.
-weights = "../../../../server/models/rtmdet-m-person.onnx"
+weights = "../../../../server/models/rf-detr-large-2026.pth"
 # Минимальная уверенность bbox человека.
 confidence_threshold = 0.25
 # IoU-порог подавления дублирующих bbox (NMS) у детектора.
+# D-FINE и RF-DETR этот параметр не используют.
 iou_threshold = 0.45
 # Размер входа модели в пикселях.
-image_size = 640
+image_size = 704
 
 [ml.pose]
 provider = "ultralytics"

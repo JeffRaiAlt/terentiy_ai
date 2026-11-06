@@ -98,6 +98,8 @@ retention_seconds = 60
 max_size_mb = 2048
 # Частота кадров и fourcc-кодек MP4-сегментов. FPS источника является верхней границей.
 fps = 15
+# Maximum tolerated RTSP/scheduler gap in recorded frame timestamps.
+maximum_frame_gap_seconds = 0.3
 codec = "mp4v"
 
 [commands]

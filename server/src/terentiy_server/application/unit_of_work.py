@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Protocol, Self, runtime_checkable
+from terentiy_server.application.monitoring_records import MonitoringRepository
 
 from terentiy_server.application.repositories import AgentRepository, CommandRepository, EventRepository, FrameRepository, IdentityRepository, MlJobRepository, ZoneRepository
 
@@ -21,6 +22,7 @@ class ServerUnitOfWork(Protocol):
     events: EventRepository
     zones: ZoneRepository
     jobs: MlJobRepository
+    monitoring: MonitoringRepository
 
     def __enter__(self) -> Self: ...
     def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None: ...

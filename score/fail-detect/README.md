@@ -5,6 +5,17 @@ Ground truth определяется как **первый исходный к�
 часть тела человека впервые касается пола**. Нумерация кадров начинается с
 нуля.
 
+В `config/V1/server.toml` выбран person-provider **RF-DETR Large**:
+`provider = "rfdetr_large"`, веса `../../../../server/models/rf-detr-large-2026.pth`,
+`image_size = 704`. Pose остаётся `yolo26l-pose.pt` с `image_size = 640`.
+Поддерживаются `ultralytics`, `rtmdet`, `dfine`, `rfdetr_large`; при переключении
+меняйте вместе provider, weights и image_size. Текущие YOLO/RTMDet/D-FINE
+используют 640, RF-DETR Large — 704; варианты приведены в комментариях TOML.
+Конфигурация score не наследует выбор модели из `server/.env.local`.
+Для RF-DETR нужен server extra `ml-rfdetr`, для D-FINE — `ml-onnx`.
+Инструкции: [RF-DETR](../../server/scripts/README-rfdetr.md),
+[D-FINE](../../server/scripts/README-dfine.md).
+
 ## Структура
 
 - `config/V1/score.toml` — параметры сценария и допустимая задержка тревоги.

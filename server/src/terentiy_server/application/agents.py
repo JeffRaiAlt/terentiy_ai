@@ -10,6 +10,7 @@ from terentiy_server.application.common import ServiceError, parse_timestamp, pa
 from terentiy_server.application.repositories import AgentRecord, FrameRecord, MediaRecord, MlJobRecord
 from terentiy_server.application.service_interfaces import MediaService
 from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
+from terentiy_server.application.monitoring_interruptions import interrupt_observations
 from terentiy_server.config.settings import HttpConfig
 from terentiy_server.domain.types import AgentCommandStatus, AgentCommandType, MediaKind, MlJobStatus, can_transition_command, command_status, COMMAND_TERMINAL_STATUSES
 
@@ -27,7 +28,12 @@ class SqlAlchemyAgentService:
         except (TypeError, ValueError) as error: raise ServiceError(422, "invalid_status", "queue_size must be an integer") from error
         if queue_size < 0: raise ServiceError(422, "invalid_status", "queue_size must not be negative")
         values = {"reported_at": parse_timestamp(body["reported_at"], "reported_at"), "agent_online": bool(body["agent_online"]), "camera_connected": bool(body["camera_connected"]), "stream_active": bool(body["stream_active"]), "queue_size": queue_size, "software_version": str(body["software_version"]), "last_frame_at": parse_timestamp(body["last_frame_at"], "last_frame_at") if body.get("last_frame_at") else None}
-        with self.uows() as uow: self._agent(uow, agent_id); uow.agents.save_status(agent_id, values)
+        with self.uows() as uow:
+            self._agent(uow, agent_id)
+            uow.monitoring.lock_camera(agent_id)
+            uow.agents.save_status(agent_id, values)
+            if not all(values[name] for name in ("agent_online", "camera_connected", "stream_active")):
+                interrupt_observations(uow, agent_id, utc_now())
         return {"agent_id": agent_id, "status": "accepted"}
     def ingest_frame(self, agent_id: str, metadata: dict[str, Any], content: bytes) -> dict[str, Any]:
         frame_id, camera_id, captured_at = parse_uuid(metadata.get("frame_id"), "frame_id"), str(metadata.get("camera_id", "")).strip(), parse_timestamp(metadata.get("captured_at"), "captured_at")

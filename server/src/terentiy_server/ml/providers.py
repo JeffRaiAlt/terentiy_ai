@@ -8,6 +8,7 @@ tracking, JSON и очередь не меняются.
 from __future__ import annotations
 
 import os
+import logging
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -227,6 +228,131 @@ class OnnxRtmdetPersonDetector(PersonDetector):
         return _non_maximum_suppression(candidates, self.config.iou_threshold)
 
 
+class OnnxDFinePersonDetector(PersonDetector):
+    """Official D-FINE deployment graph: RGB images + sizes -> labels/boxes/scores.
+
+    Uses black letterboxing as in upstream onnx_inf.py. Labels are contiguous
+    COCO indices (person=0), before COCO category remapping. D-FINE is NMS-free;
+    config.iou_threshold is intentionally unused.
+    """
+
+    def __init__(self, config: PersonModelConfig, device: str) -> None:
+        _require_file(config.weights, "D-FINE ONNX")
+        try:
+            _prepare_onnx_cuda_runtime()
+            import onnxruntime as ort
+        except ImportError as error:
+            raise RuntimeError("Install the 'ml-onnx' extra for provider dfine") from error
+        self.config = config
+        providers = _onnx_execution_providers(device)
+        options = [{} for _ in providers]
+        if device.strip().lower().startswith("cuda:"):
+            options[0] = {"device_id": int(device.strip().split(":", 1)[1])}
+        self.session = ort.InferenceSession(
+            str(config.weights), providers=providers, provider_options=options,
+        )
+        inputs = {item.name: item for item in self.session.get_inputs()}
+        outputs = {item.name for item in self.session.get_outputs()}
+        if set(inputs) != {"images", "orig_target_sizes"} or not {"labels", "boxes", "scores"} <= outputs:
+            raise ValueError("D-FINE requires the official ONNX export with images/orig_target_sizes inputs and labels/boxes/scores outputs")
+        shape = inputs["images"].shape
+        if len(shape) != 4 or any(isinstance(dim, int) and dim != config.image_size for dim in shape[2:]):
+            raise ValueError(f"D-FINE image_size={config.image_size} does not match ONNX input {shape}")
+        if inputs["images"].type != "tensor(float)" or inputs["orig_target_sizes"].type != "tensor(int64)":
+            raise ValueError("D-FINE expects float32 images and int64 orig_target_sizes")
+        active = self.session.get_providers()
+        logger = logging.getLogger(__name__)
+        logger.info("D-FINE ready | weights=%s | requested_device=%s | providers=%s", config.weights, device, active)
+        if device.strip().lower().startswith("cuda") and "CUDAExecutionProvider" not in active:
+            logger.warning("D-FINE CUDA unavailable; using CPU fallback")
+
+    @property
+    def name(self) -> str:
+        return "onnx-dfine-person"
+
+    def detect(self, image: Any) -> list[PersonCandidate]:
+        import cv2
+        import numpy as np
+
+        height, width = image.shape[:2]
+        size = self.config.image_size
+        scale = min(size / width, size / height)
+        resized_width, resized_height = max(1, int(width * scale)), max(1, int(height * scale))
+        left, top = (size - resized_width) // 2, (size - resized_height) // 2
+        canvas = np.zeros((size, size, 3), dtype=np.uint8)
+        canvas[top:top + resized_height, left:left + resized_width] = cv2.resize(image, (resized_width, resized_height))
+        tensor = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32) / 255.0
+        labels, boxes, scores = self.session.run(
+            ["labels", "boxes", "scores"],
+            {"images": tensor, "orig_target_sizes": np.array([[size, size]], dtype=np.int64)},
+        )
+        candidates = []
+        for label, box, score in zip(labels[0], boxes[0], scores[0]):
+            if int(label) != 0 or not np.isfinite(score) or score < self.config.confidence_threshold or not np.isfinite(box).all():
+                continue
+            x1, y1, x2, y2 = map(float, box)
+            bbox = (
+                max(0.0, min(width, (x1 - left) * width / resized_width)),
+                max(0.0, min(height, (y1 - top) * height / resized_height)),
+                max(0.0, min(width, (x2 - left) * width / resized_width)),
+                max(0.0, min(height, (y2 - top) * height / resized_height)),
+            )
+            if bbox[2] > bbox[0] and bbox[3] > bbox[1]:
+                candidates.append(PersonCandidate(bbox, float(score)))
+        return candidates
+
+
+class RFDetrLargePersonDetector(PersonDetector):
+    """Local RF-DETR Large COCO checkpoint; RGB inference, original XYXY output.
+
+    RF-DETR uses COCO category IDs (person=1), unlike YOLO/D-FINE's person=0.
+    The SDK owns resize/normalization and coordinate restoration. No NMS.
+    """
+
+    def __init__(self, config: PersonModelConfig, device: str) -> None:
+        _require_file(config.weights, "RF-DETR Large")
+        if config.image_size <= 0 or config.image_size % 32:
+            raise ValueError("RF-DETR Large image_size must be a positive multiple of 32 (native resolution: 704)")
+        try:
+            from rfdetr import RFDETRLarge
+        except ImportError as error:
+            raise RuntimeError("Install the 'ml-rfdetr' extra for provider rfdetr_large") from error
+        self.config, self.device = config, _select_device(device)
+        self.model = RFDETRLarge(
+            pretrain_weights=str(config.weights), device=self.device,
+            resolution=config.image_size,
+        )
+        # Eager inference avoids a compilation pause and duplicate training weights.
+        self.model.inference(compile=False, inplace=True)
+        logging.getLogger(__name__).info(
+            "RF-DETR Large ready | weights=%s | device=%s | image_size=%s",
+            config.weights, self.device, config.image_size,
+        )
+
+    @property
+    def name(self) -> str:
+        return "rfdetr-large-person"
+
+    def detect(self, image: Any) -> list[PersonCandidate]:
+        import numpy as np
+
+        height, width = image.shape[:2]
+        result = self.model.predict(
+            np.ascontiguousarray(image[:, :, ::-1]),
+            threshold=self.config.confidence_threshold, include_source_image=False,
+        )
+        people = []
+        for box, score, class_id in zip(result.xyxy, result.confidence, result.class_id):
+            if int(class_id) != 1 or not np.isfinite(score) or score < self.config.confidence_threshold or not np.isfinite(box).all():
+                continue
+            x1, y1, x2, y2 = map(float, box)
+            bbox = (max(0.0, min(width, x1)), max(0.0, min(height, y1)),
+                    max(0.0, min(width, x2)), max(0.0, min(height, y2)))
+            if bbox[2] > bbox[0] and bbox[3] > bbox[1]:
+                people.append(PersonCandidate(bbox, float(score)))
+        return people
+
+
 class UltralyticsPoseDetector(PoseDetector):
     """Adapter Ultralytics YOLO Pose, сопоставляющий 17 COCO keypoints с именами."""
     def __init__(self, config: PoseModelConfig, device: str) -> None:
@@ -325,9 +451,9 @@ class OnnxRtmposeDetector(PoseDetector):
 
 def create_person_detector(config: PersonModelConfig, device: str) -> PersonDetector:
     """Создать person adapter по enum; неизвестный provider — ошибка старта worker."""
-    providers = {PersonProvider.ULTRALYTICS: UltralyticsPersonDetector, PersonProvider.RTMDET: OnnxRtmdetPersonDetector}
+    providers = {PersonProvider.ULTRALYTICS: UltralyticsPersonDetector, PersonProvider.RTMDET: OnnxRtmdetPersonDetector, PersonProvider.DFINE: OnnxDFinePersonDetector, PersonProvider.RFDETR_LARGE: RFDetrLargePersonDetector}
     try: return providers[config.provider](config, device)
-    except KeyError as error: raise ValueError(f"Unsupported person provider {config.provider!r}; use 'ultralytics' or 'rtmdet'") from error
+    except KeyError as error: raise ValueError(f"Unsupported person provider {config.provider!r}; use 'ultralytics', 'rtmdet', 'dfine' or 'rfdetr_large'") from error
 
 
 def create_pose_detector(config: PoseModelConfig, device: str) -> PoseDetector:

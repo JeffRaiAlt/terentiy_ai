@@ -89,8 +89,9 @@ class ZoneRecord:
     version: int
     created_at: datetime
     updated_at: datetime
-    enabled: bool = True
+    enabled: bool = False
     revision: int = 1
+    enabled_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +109,7 @@ class ZoneRuleRecord:
     active_from: str | None
     active_to: str | None
     time_zone: str | None
+    hold_seconds: int = 0
 
 
 @dataclass(frozen=True)

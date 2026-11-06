@@ -33,6 +33,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--clip-set", type=Path, required=True)
     parser.add_argument("--run-id")
+    parser.add_argument("--run-path-file", type=Path, help="Write the completed run directory here for launchers; independent of library stdout")
     return parser.parse_args()
 
 
@@ -128,7 +129,7 @@ def print_inference_runtime(analyzer: ServerFrameAnalyzer) -> None:
         hardware = "GPU (CUDA)" if active_provider == "CUDAExecutionProvider" else "CPU"
         person_runtime = f"{hardware}; ONNX Runtime active={active_provider}"
     else:
-        person_runtime = f"requested device={requested_device}"
+        person_runtime = f"PyTorch device={getattr(person_model, 'device', 'unknown')}"
     print(
         "[fail-detect] Inference runtime | "
         f"requested={requested_device} | person={person_runtime} | "
@@ -279,6 +280,8 @@ def main() -> int:
         file=sys.stderr,
         flush=True,
     )
+    if arguments.run_path_file is not None:
+        arguments.run_path_file.write_text(str(run_directory.resolve()) + "\n", encoding="utf-8")
     print(run_directory)
     return 0
 

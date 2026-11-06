@@ -472,6 +472,15 @@ class EdgeAgent:
         elif utc_now() < end_at:
             return False, pending
         if not source_clip and (clip_path is None or not clip_path.is_file()):
+            # Wall time can reach the end before the sampler records that frame.
+            recorded_until = self.video_buffer.recorded_until
+            if (recorded_until is None or recorded_until < end_at) and utc_now() < end_at + timedelta(seconds=5):
+                return False, pending
+            recording_start = self.video_buffer.recording_started_at
+            if recording_start is not None and start_at < recording_start <= event_at:
+                LOGGER.warning("Clip prehistory shortened at recorder startup | command_id=%s | requested_start=%s | actual_start=%s", pending.command_id, start_at, recording_start)
+                start_at = recording_start
+                pending = replace(pending, before_seconds=(event_at - start_at).total_seconds())
             try:
                 clip_path = self.video_buffer.build_clip(pending.command_id, start_at, end_at)
             except Exception as error:

@@ -84,6 +84,8 @@ class PersonProvider(StrEnum):
     """Поддерживаемые реализации детектора людей."""
     ULTRALYTICS = "ultralytics"
     RTMDET = "rtmdet"
+    DFINE = "dfine"
+    RFDETR_LARGE = "rfdetr_large"
 
 
 class PoseProvider(StrEnum):

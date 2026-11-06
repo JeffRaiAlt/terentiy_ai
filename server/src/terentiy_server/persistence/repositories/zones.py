@@ -1,9 +1,10 @@
 """SQLAlchemy adapter critical zones and their binding state."""
 from __future__ import annotations
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
+from terentiy_server.application.common import ServiceError
 from terentiy_server.application.repositories import BindingRecord, BindingSessionRecord, ZoneRecord, ZoneRuleRecord
 from terentiy_server.persistence.entities.zones import Zone, ZoneBinding, ZoneBindingSession, ZoneRule
 
@@ -12,11 +13,11 @@ ACTIVE = ("waiting_for_frame", "waiting_for_person", "collecting")
 
 
 def _zone(row: Zone) -> ZoneRecord:
-    return ZoneRecord(row.id, row.agent_id, row.camera_id, row.name, row.polygon_json, row.reference_frame_id, row.reference_media_id, row.state, row.version, row.created_at, row.updated_at, row.enabled, row.revision)
+    return ZoneRecord(row.id, row.agent_id, row.camera_id, row.name, row.polygon_json, row.reference_frame_id, row.reference_media_id, row.state, row.version, row.created_at, row.updated_at, row.enabled, row.revision, row.enabled_at)
 
 
 def _rule(row: ZoneRule) -> ZoneRuleRecord:
-    return ZoneRuleRecord(row.id, row.zone_id, row.position, row.trigger_kind, row.active_from, row.active_to, row.time_zone)
+    return ZoneRuleRecord(row.id, row.zone_id, row.position, row.trigger_kind, row.active_from, row.active_to, row.time_zone, row.hold_seconds)
 
 
 def _session(row: ZoneBindingSession) -> BindingSessionRecord:
@@ -30,16 +31,42 @@ def _binding(row: ZoneBinding) -> BindingRecord:
 class SqlAlchemyZoneRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
+        self._loaded_zones: dict[str, ZoneRecord] = {}
+
+    def _remember_zone(self, row: Zone) -> ZoneRecord:
+        record = _zone(row)
+        self._loaded_zones.setdefault(record.id, record)
+        return record
 
     def zone(self, zone_id: str) -> ZoneRecord | None:
         row = self.session.get(Zone, zone_id)
-        return _zone(row) if row else None
+        return self._remember_zone(row) if row else None
 
     def camera_zones(self, agent_id: str, camera_id: str) -> list[ZoneRecord]:
-        return [_zone(row) for row in self.session.scalars(select(Zone).where(Zone.agent_id == agent_id, Zone.camera_id == camera_id).order_by(Zone.created_at))]
+        return [self._remember_zone(row) for row in self.session.scalars(select(Zone).where(Zone.agent_id == agent_id, Zone.camera_id == camera_id).order_by(Zone.created_at))]
 
     def save_zone(self, record: ZoneRecord) -> None:
-        self.session.merge(Zone(id=record.id, agent_id=record.agent_id, camera_id=record.camera_id, name=record.name, polygon_json=record.polygon, reference_frame_id=record.reference_frame_id, reference_media_id=record.reference_media_id, state=record.state, version=record.version, created_at=record.created_at, updated_at=record.updated_at, enabled=record.enabled, revision=record.revision))
+        previous = self._loaded_zones.get(record.id)
+        if previous is None:
+            previous = self.zone(record.id)
+        values = dict(agent_id=record.agent_id, camera_id=record.camera_id, name=record.name, polygon_json=record.polygon, reference_frame_id=record.reference_frame_id, reference_media_id=record.reference_media_id, state=record.state, version=record.version, created_at=record.created_at, updated_at=record.updated_at, enabled=record.enabled, revision=record.revision, enabled_at=record.enabled_at)
+        if previous is None:
+            self.session.add(Zone(id=record.id, **values))
+        else:
+            # Compare and write in one SQL statement. Worker binding updates do
+            # not change revision, so also compare their state and timestamp.
+            result = self.session.execute(
+                update(Zone).where(
+                    Zone.id == record.id,
+                    Zone.revision == previous.revision,
+                    Zone.version == previous.version,
+                    Zone.state == previous.state,
+                    Zone.updated_at == previous.updated_at,
+                ).values(**values).execution_options(synchronize_session="fetch")
+            )
+            if result.rowcount != 1:
+                raise ServiceError(409, "zone_revision_conflict", "Zone was changed since it was read")
+        self._loaded_zones[record.id] = record
 
     def delete_zone(self, zone_id: str) -> None:
         self.session.execute(delete(Zone).where(Zone.id == zone_id))
@@ -52,7 +79,7 @@ class SqlAlchemyZoneRepository:
         self.session.execute(delete(ZoneRule).where(ZoneRule.zone_id == zone_id))
         self.session.flush()
         for rule in rules:
-            self.session.add(ZoneRule(id=rule.id, zone_id=zone_id, position=rule.position, trigger_kind=rule.trigger, active_from=rule.active_from, active_to=rule.active_to, time_zone=rule.time_zone))
+            self.session.add(ZoneRule(id=rule.id, zone_id=zone_id, position=rule.position, trigger_kind=rule.trigger, active_from=rule.active_from, active_to=rule.active_to, time_zone=rule.time_zone, hold_seconds=rule.hold_seconds))
 
     def binding_session(self, session_id: str) -> BindingSessionRecord | None:
         row = self.session.get(ZoneBindingSession, session_id)

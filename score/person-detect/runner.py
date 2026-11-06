@@ -53,6 +53,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True, help="Путь к score.toml")
     parser.add_argument("--clip-set", type=Path, required=True, help="Файл с clip_id")
     parser.add_argument("--run-id", help="Необязательный идентификатор run")
+    parser.add_argument("--run-path-file", type=Path, help="Write the completed run directory here for launchers; independent of library stdout")
     return parser.parse_args()
 
 
@@ -190,8 +191,11 @@ def load_person_detector(server_config_path: Path) -> tuple[Any, dict[str, Any]]
 def inference_runtime(detector: Any, requested_device: str) -> dict[str, str]:
     session = getattr(detector, "session", None)
     providers = session.get_providers() if session is not None and hasattr(session, "get_providers") else []
-    active = providers[0] if providers else "unknown"
-    hardware = "GPU (CUDA)" if active == "CUDAExecutionProvider" else "CPU"
+    device = str(getattr(detector, "device", "unknown"))
+    active = providers[0] if providers else f"PyTorch ({device})"
+    hardware = ("GPU (CUDA)" if active == "CUDAExecutionProvider" or (not providers and device.startswith("cuda"))
+                else "GPU (MPS)" if not providers and device == "mps"
+                else "CPU" if active == "CPUExecutionProvider" or device == "cpu" else "unknown")
     return {"requested_device": requested_device, "active_provider": active, "hardware": hardware}
 
 
@@ -316,7 +320,7 @@ def main() -> int:
         print(
             "[person-detect] Inference runtime | "
             f"requested={runtime['requested_device']} | person={runtime['hardware']}; "
-            f"ONNX Runtime active={runtime['active_provider']}",
+            f"active={runtime['active_provider']}",
             file=sys.stderr,
             flush=True,
         )
@@ -445,6 +449,8 @@ def main() -> int:
             json.dumps(run_metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         logger.info("Evaluation run completed | run_directory=%s", run_directory)
+        if arguments.run_path_file is not None:
+            arguments.run_path_file.write_text(str(run_directory.resolve()) + "\n", encoding="utf-8")
         print(run_directory)
         return 0
     except Exception:

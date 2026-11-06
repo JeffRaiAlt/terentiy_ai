@@ -5,6 +5,17 @@
 и production worker, но не запускает pose, правила падения, БД, HTTP или
 создание событий.
 
+В `config/V1/server.toml` выбран **RF-DETR Large**: `provider = "rfdetr_large"`,
+веса `../../../../server/models/rf-detr-large-2026.pth`, `image_size = 704`.
+Конфигурация score фиксирована и не наследует выбор модели из `server/.env.local`.
+Поддерживаются `ultralytics`, `rtmdet`, `dfine`, `rfdetr_large`; при переключении
+меняйте вместе provider, weights и image_size. Для текущих YOLO/RTMDet/D-FINE
+используется 640, для RF-DETR Large — 704. Варианты приведены в комментариях TOML.
+Для RF-DETR нужен установленный server extra `ml-rfdetr`; для D-FINE — `ml-onnx`.
+Установка, веса и команды: [RF-DETR](../../server/scripts/README-rfdetr.md),
+[D-FINE](../../server/scripts/README-dfine.md).
+Новые запуски создают отдельные результаты; старые run-каталоги сохраняются.
+
 Для каждого клипа обязателен raw-экспорт CVAT `../data/adl/annotations/<clip_id>.json`;
 отчёт дополнительно содержит `bbox_iou`. Эта метрика сопоставляет bbox
 детектора с bbox реального человека из CVAT: несовпадающая рамка на картине

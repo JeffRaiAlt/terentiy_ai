@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -12,12 +13,16 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, select
 
 from terentiy_server.application.api import create_http_app
+from terentiy_server.application.common import ServiceError
 from terentiy_server.application.installations import Installation, InstallationCodeRegistry
 from terentiy_server.application.agents import SqlAlchemyAgentService
 from terentiy_server.application.identity import SqlAlchemyIdentityService
 from terentiy_server.application.mobile import SqlAlchemyMobileService
 from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
 from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
+from terentiy_server.application.monitoring import ZoneMonitoringProcessor
+from terentiy_server.application.notifications import MobileNotificationService
+from terentiy_server.config.settings import MonitoringConfig
 from terentiy_server.config.settings import ClipCommandConfig, HttpConfig, SecurityConfig, WorkerConfig, ZoneBindingConfig
 from terentiy_server.persistence.database import create_session_factory
 from terentiy_server.persistence.entities import Base, FallEvent
@@ -61,9 +66,9 @@ class ApiFlowTests(unittest.TestCase):
         self.mobile = SqlAlchemyMobileService(uows, storage, http)
         self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1")
         self.zones = SqlAlchemyZoneService(uows, self.zone_config, http)
-        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config))
+        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig()))
         self.engine = engine
-        self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, self.zones, lambda: True))
+        self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, self.zones, lambda: True, MobileNotificationService(uows)))
 
     def tearDown(self) -> None:
         self.client.close()
@@ -214,7 +219,7 @@ class ApiFlowTests(unittest.TestCase):
             self.assertEqual(202, response.status_code, response.text)
 
         other_worker = SqlAlchemyMlQueueService(
-            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config)
+            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig())
         )
         first = self.jobs.claim_next()
         self.assertIsNotNone(first)
@@ -335,16 +340,16 @@ class ApiFlowTests(unittest.TestCase):
         polygon = [[0.2, 0.6], [0.8, 0.6], [0.8, 0.95], [0.2, 0.95]]
         reference = upload_and_analyze(1, base_time, {"people": []})
 
-        # Без rules и enabled — включена, одно правило «вход, всегда».
+        # Новая зона выключена; настройки передаются при включении.
         plain = self.client.post(zones_url, headers=headers, json={"name": "Окно", "polygon": polygon, "reference_frame_id": reference})
         self.assertEqual(201, plain.status_code, plain.text)
-        self.assertTrue(plain.json()["enabled"])
+        self.assertFalse(plain.json()["enabled"])
         self.assertEqual(1, plain.json()["revision"])
-        self.assertEqual([{"rule_id": plain.json()["rules"][0]["rule_id"], "trigger": "enter"}], plain.json()["rules"])
+        self.assertEqual([], plain.json()["rules"])
 
         night = {"trigger": "exit", "schedule": {"from": "22:00", "to": "07:00", "time_zone": "Europe/Moscow"}}
         created = self.client.post(zones_url, headers=headers, json={
-            "name": "Дверь", "polygon": polygon, "reference_frame_id": reference, "enabled": True, "rules": [night],
+            "name": "Дверь", "polygon": polygon, "reference_frame_id": reference, "rules": [night],
         })
         self.assertEqual(201, created.status_code, created.text)
         zone = created.json()
@@ -370,12 +375,12 @@ class ApiFlowTests(unittest.TestCase):
         upload_and_analyze(3, base_time + timedelta(seconds=2), pose)
         self.assertEqual("bound", self.client.get(zone_url, headers=headers).json()["state"])
 
-        # Переключатель и имя не трогают привязку и версию разметки.
-        switched = self.client.patch(zone_url, headers=headers, json={"revision": 1, "enabled": False, "name": "Входная дверь"})
+        # Имя не трогает привязку и версию разметки.
+        switched = self.client.patch(zone_url, headers=headers, json={"revision": 1, "name": "Входная дверь"})
         self.assertEqual(200, switched.status_code, switched.text)
         self.assertEqual(("bound", 1, 2, False, "Входная дверь"), (switched.json()["state"], switched.json()["version"], switched.json()["revision"], switched.json()["enabled"], switched.json()["name"]))
 
-        stale = self.client.patch(zone_url, headers=headers, json={"revision": 1, "enabled": True})
+        stale = self.client.patch(zone_url, headers=headers, json={"revision": 1, "name": "Stale"})
         self.assertEqual(409, stale.status_code)
         self.assertEqual("zone_revision_conflict", stale.json()["code"])
 
@@ -401,6 +406,105 @@ class ApiFlowTests(unittest.TestCase):
         self.assertEqual(204, self.client.delete(zone_url, headers=headers).status_code)
         with self.sessions() as session:
             self.assertEqual([], list(session.scalars(select(ZoneRule).where(ZoneRule.zone_id == zone["zone_id"]))))
+
+    def test_zone_rule_id_invalid_types_return_422(self) -> None:
+        self._start_test_binding()
+        for rule_id in ([], {}, 1, True, None, "unknown-rule"):
+            with self.subTest(rule_id=rule_id):
+                response = self.client.patch(self.binding_zone_url, headers=self.binding_headers, json={
+                    "revision": 1, "rules": [{"trigger": "enter", "rule_id": rule_id}],
+                })
+                self.assertEqual(422, response.status_code, response.text)
+                self.assertEqual("invalid_zone", response.json()["code"])
+        current = self.client.get(self.binding_zone_url, headers=self.binding_headers).json()
+        self.assertEqual(1, current["revision"])
+        self.assertEqual(self.binding_zone["rules"], current["rules"])
+
+    def test_monitoring_requires_explicit_enable_with_settings(self) -> None:
+        self._start_test_binding()
+        url, headers = self.binding_zone_url, self.binding_headers
+        self.assertFalse(self.binding_zone["enabled"])
+        self.assertIsNone(self.binding_zone["enabled_at"])
+        self.assertEqual(409, self.client.post(f"{url}/monitoring/enable", headers=headers, json={"revision": 1}).status_code)
+        self.assertEqual(422, self.client.patch(url, headers=headers, json={"revision": 1, "enabled": True}).status_code)
+        pose = {"people": [{"bbox_xyxy": [35, 20, 65, 85]}], "poses": [{"track_id": 1, "bbox_xyxy": [35, 20, 65, 85], "keypoints": [{"name": "left_ankle", "x": 45, "y": 80, "confidence": 0.9}, {"name": "right_ankle", "x": 55, "y": 80, "confidence": 0.9}]}]}
+        self._analyze_binding_frame(pose)
+        self._analyze_binding_frame(pose)
+        for hold in (-1, True, 0.5, "5", None, 2147483648):
+            response = self.client.post(f"{url}/monitoring/enable", headers=headers, json={
+                "revision": 1, "rules": [{"trigger": "enter", "hold_seconds": hold}],
+            })
+            self.assertEqual(422, response.status_code, response.text)
+        self.assertEqual(422, self.client.post(f"{url}/monitoring/enable", headers=headers, json={"revision": 1, "rules": []}).status_code)
+        rule = {"trigger": "enter", "hold_seconds": 10, "schedule": {"from": "22:00", "to": "07:00", "time_zone": "Europe/Moscow"}}
+        enabled = self.client.post(f"{url}/monitoring/enable", headers=headers, json={"revision": 1, "rules": [rule]})
+        self.assertEqual(200, enabled.status_code, enabled.text)
+        zone = enabled.json()
+        self.assertTrue(zone["enabled"])
+        self.assertIsNotNone(zone["enabled_at"])
+        self.assertEqual(("bound", 1, 2), (zone["state"], zone["version"], zone["revision"]))
+        self.assertEqual(10, zone["rules"][0]["hold_seconds"])
+        self.assertEqual(rule["schedule"], zone["rules"][0]["schedule"])
+        self.assertEqual(zone, self.client.get(url, headers=headers).json())
+        self.assertEqual(409, self.client.post(f"{url}/monitoring/enable", headers=headers, json={"revision": 2}).status_code)
+        self.assertEqual(409, self.client.patch(url, headers=headers, json={"revision": 2, "rules": []}).status_code)
+        self.assertEqual(409, self.client.post(f"{url}/monitoring/disable", headers=headers, json={"revision": 1}).status_code)
+        disabled = self.client.post(f"{url}/monitoring/disable", headers=headers, json={"revision": 2})
+        self.assertEqual(200, disabled.status_code, disabled.text)
+        self.assertFalse(disabled.json()["enabled"])
+        self.assertIsNone(disabled.json()["enabled_at"])
+        self.assertEqual(zone["rules"], disabled.json()["rules"])
+        # Повторное отключение не меняет revision.
+        self.assertEqual(3, self.client.post(f"{url}/monitoring/disable", headers=headers, json={"revision": 3}).json()["revision"])
+        enabled = self.client.post(f"{url}/monitoring/enable", headers=headers, json={"revision": 3})
+        self.assertEqual(200, enabled.status_code, enabled.text)
+        self.assertEqual("enter", enabled.json()["rules"][0]["trigger"])
+        self.assertEqual(0, enabled.json()["rules"][0]["hold_seconds"])
+        self.assertNotIn("schedule", enabled.json()["rules"][0])
+        self.assertNotEqual(zone["enabled_at"], enabled.json()["enabled_at"])
+        redrawn = self.client.put(url, headers=headers, json={
+            "name": "Redrawn", "polygon": self.binding_zone["polygon"],
+            "reference_frame_id": self.binding_reference_frame, "version": 1,
+        })
+        self.assertEqual(200, redrawn.status_code, redrawn.text)
+        self.assertFalse(redrawn.json()["enabled"])
+        self.assertIsNone(redrawn.json()["enabled_at"])
+
+    def test_stale_zone_write_cannot_restore_enabled_or_replace_rules(self) -> None:
+        self._start_test_binding()
+        zone_id = self.binding_zone["zone_id"]
+        with self.assertRaises(ServiceError) as conflict:
+            with SqlAlchemyUnitOfWork(self.sessions) as stale:
+                original = stale.zones.zone(zone_id)
+                assert original is not None
+                switched = self.client.patch(self.binding_zone_url, headers=self.binding_headers, json={
+                    "revision": 1, "name": "Fresh phone",
+                })
+                self.assertEqual(200, switched.status_code, switched.text)
+                stale.zones.replace_zone_rules(zone_id, [])
+                stale.zones.save_zone(replace(original, enabled=True, name="Stale phone", revision=2))
+        self.assertEqual((409, "zone_revision_conflict"), (conflict.exception.status, conflict.exception.code))
+        current = self.client.get(self.binding_zone_url, headers=self.binding_headers).json()
+        self.assertFalse(current["enabled"])
+        self.assertEqual("Fresh phone", current["name"])
+        self.assertEqual(2, current["revision"])
+        self.assertEqual(self.binding_zone["rules"], current["rules"])
+
+    def test_stale_zone_write_cannot_overwrite_binding_state(self) -> None:
+        self._start_test_binding()
+        zone_id = self.binding_zone["zone_id"]
+        with self.assertRaises(ServiceError):
+            with SqlAlchemyUnitOfWork(self.sessions) as stale:
+                original = stale.zones.zone(zone_id)
+                assert original is not None
+                with SqlAlchemyUnitOfWork(self.sessions) as worker:
+                    current = worker.zones.zone(zone_id)
+                    assert current is not None
+                    worker.zones.save_zone(replace(current, state="bound"))
+                stale.zones.save_zone(replace(original, enabled=False, revision=2))
+        current = self.client.get(self.binding_zone_url, headers=self.binding_headers).json()
+        self.assertEqual("bound", current["state"])
+        self.assertFalse(current["enabled"])
 
     def _start_test_binding(self) -> None:
         agent = self.client.post("/api/v1/agents/activate", json={

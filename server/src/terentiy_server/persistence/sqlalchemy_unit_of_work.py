@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import TracebackType
 
 from sqlalchemy.orm import Session, sessionmaker
+from terentiy_server.persistence.repositories.monitoring import SqlAlchemyMonitoringRepository
 
 from terentiy_server.persistence.repositories import SqlAlchemyAgentRepository, SqlAlchemyCommandRepository, SqlAlchemyEventRepository, SqlAlchemyFrameRepository, SqlAlchemyIdentityRepository, SqlAlchemyMlJobRepository, SqlAlchemyZoneRepository
 
@@ -28,6 +29,7 @@ class SqlAlchemyUnitOfWork:
         self.events = SqlAlchemyEventRepository(self._session)
         self.zones = SqlAlchemyZoneRepository(self._session)
         self.jobs = SqlAlchemyMlJobRepository(self._session)
+        self.monitoring = SqlAlchemyMonitoringRepository(self._session)
         return self
 
     def commit(self) -> None:

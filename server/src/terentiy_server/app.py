@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
+from contextlib import suppress
 from pathlib import Path
 
 import uvicorn
@@ -23,6 +25,8 @@ from terentiy_server.application.identity import SqlAlchemyIdentityService
 from terentiy_server.application.mobile import SqlAlchemyMobileService
 from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
 from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
+from terentiy_server.application.monitoring import DetectionLossWatchdog, ZoneMonitoringProcessor
+from terentiy_server.application.notifications import MobileNotificationService
 from terentiy_server.application.service_interfaces import AgentService, IdentityService, MlQueueService, MobileService, ZoneService
 from terentiy_server.config.settings import ServerSettings, config_path_from_environment
 from terentiy_server.diagnostics.logging_setup import configure_logging
@@ -59,12 +63,12 @@ def _build_infrastructure(
 
 def build_api_components(
     config_path: str | Path,
-) -> tuple[ServerSettings, Engine, IdentityService, AgentService, MobileService, ZoneService]:
+) -> tuple[ServerSettings, Engine, IdentityService, AgentService, MobileService, ZoneService, MobileNotificationService]:
     """Собрать только сервисы HTTP-процесса; ML worker здесь не создаётся."""
     settings, engine, sessions, storage = _build_infrastructure(config_path, "SERVER")
     uows = lambda: SqlAlchemyUnitOfWork(sessions)
     identity = SqlAlchemyIdentityService(uows, InstallationCodeRegistry.from_file(settings.installation_codes.path), settings.security)
-    return settings, engine, identity, SqlAlchemyAgentService(uows, storage, settings.http), SqlAlchemyMobileService(uows, storage, settings.http), SqlAlchemyZoneService(uows, settings.zones, settings.http)
+    return settings, engine, identity, SqlAlchemyAgentService(uows, storage, settings.http), SqlAlchemyMobileService(uows, storage, settings.http), SqlAlchemyZoneService(uows, settings.zones, settings.http), MobileNotificationService(uows)
 
 
 def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[ServerSettings, Engine, MlQueueService]:
@@ -74,7 +78,7 @@ def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[Se
     упорядоченного потока кадров агента от остальных worker-процессов.
     """
     settings, engine, sessions, storage = _build_infrastructure(config_path, "WORKER")
-    return settings, engine, SqlAlchemyMlQueueService(lambda: SqlAlchemyUnitOfWork(sessions), storage, settings.worker, settings.clips, worker_id, SqlAlchemyZoneFrameService(settings.zones))
+    return settings, engine, SqlAlchemyMlQueueService(lambda: SqlAlchemyUnitOfWork(sessions), storage, settings.worker, settings.clips, worker_id, SqlAlchemyZoneFrameService(settings.zones), ZoneMonitoringProcessor(settings.monitoring))
 
 
 def create_app(config_path: str | Path | None = None) -> FastAPI:
@@ -84,21 +88,36 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
     ``app.state`` хранит только инфраструктурные объекты для host/диагностики;
     endpoints получают сервисы через замыкание ``create_http_app``.
     """
-    settings, engine, identity, agents, mobile, zones = build_api_components(config_path or config_path_from_environment())
-    app = create_http_app(identity, agents, mobile, zones, lambda: check_database(create_session_factory(engine)))
+    settings, engine, identity, agents, mobile, zones, notifications = build_api_components(config_path or config_path_from_environment())
+    app = create_http_app(identity, agents, mobile, zones, lambda: check_database(create_session_factory(engine)), notifications)
+    watchdog = DetectionLossWatchdog(lambda: SqlAlchemyUnitOfWork(create_session_factory(engine)), settings.monitoring)
     app.state.settings = settings
     app.state.engine = engine
 
     @app.on_event("shutdown")
-    def dispose_engine() -> None:
+    async def dispose_engine() -> None:
+        app.state.monitoring_stop.set()
+        await app.state.monitoring_task
         LOGGER.info("HTTP API stopping")
         engine.dispose()
 
     @app.on_event("startup")
-    def log_startup() -> None:
+    async def log_startup() -> None:
+        app.state.monitoring_stop = asyncio.Event()
+        app.state.monitoring_task = asyncio.create_task(_watch_cameras(watchdog, app.state.monitoring_stop))
         LOGGER.info("HTTP API started | host=%s | port=%s", settings.http.host, settings.http.port)
 
     return app
+
+
+async def _watch_cameras(watchdog: DetectionLossWatchdog, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(watchdog.tick)
+        except Exception:
+            LOGGER.exception("Camera monitoring watchdog failed; retrying")
+        with suppress(TimeoutError):
+            await asyncio.wait_for(stop.wait(), timeout=1)
 
 
 def run(config_path: str | Path | None = None) -> None:

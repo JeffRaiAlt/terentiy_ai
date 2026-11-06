@@ -13,14 +13,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DATA_ROOT = ROOT / "data"
 SCENARIO_FIELDS = (
-    "lighting", "pose", "distance", "occlusion", "distractors", "people", "room",
+    "label", "capture_mode", "lighting", "distance", "occlusion", "distractors", "people",
 )
-MANIFEST_FIELDS = ("clip_id", "video_file", "fps", "n_frames", *SCENARIO_FIELDS)
+MANIFEST_FIELDS = ("clip_id", "video_file", "source_id", "apartment_id", "room_id", "person_id", "camera_setup_id", "fps", "n_frames", "width", "height", *SCENARIO_FIELDS)
 
 
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", choices=("fall", "adl", "all"), default="all")
+    parser.add_argument("--layout", choices=("internet",), default="internet", help="Плоские videos/annotations без идентификаторов квартиры")
+    parser.add_argument("--source-id", default=None, help="ID из sources.csv; иначе сохранить прежнее значение")
     parser.add_argument("--check", action="store_true", help="Проверить входные JSON/MP4, не записывая CSV")
     return parser.parse_args()
 
@@ -85,7 +87,9 @@ def parse_json(path: Path, clip_id: str, n_frames: int, width: int, height: int)
             (shape for shape in track.get("shapes", []) if isinstance(shape, dict) and shape.get("type") == "rectangle"),
             key=lambda shape: int(shape["frame"]),
         )
+        occlusion = attributes(track).get("occlusion", "none")
         for shape_index, box in enumerate(shapes):
+            occlusion = attributes(box).get("occlusion", occlusion)
             start = int(box["frame"])
             stop = int(shapes[shape_index + 1]["frame"]) if shape_index + 1 < len(shapes) else n_frames
             if start < 0 or start >= n_frames or stop <= start or stop > n_frames:
@@ -101,54 +105,46 @@ def parse_json(path: Path, clip_id: str, n_frames: int, width: int, height: int)
             for frame in range(start, stop):
                 ratio = (frame - start) / (stop - start) if stop > start else 0
                 values = [float(left) + (float(right) - float(left)) * ratio for left, right in zip(points, next_points)]
-                person_frames[frame].append({"track_id": track_id, "xtl": values[0], "ytl": values[1], "xbr": values[2], "ybr": values[3]})
+                person_frames[frame].append({"occlusion": occlusion, "track_id": track_id, "xtl": values[0], "ytl": values[1], "xbr": values[2], "ybr": values[3]})
 
-    actions: list[dict[str, object]] = []
-    tags: dict[tuple[str, str], list[tuple[int, str, str]]] = defaultdict(list)
+    boundaries = {}
+    action_names = set()
+    allowed = {"fall", "sit_down", "lie_down", "rise", "sit_on_floor", "slide_down_wall", "crouch", "bend", "kneel", "walk", "other"}
     for tag in payload["tags"]:
-        if not isinstance(tag, dict) or tag.get("label") != "action_event":
+        if tag.get("label") != "action_event":
             continue
-        values = {str(item.get("name")): str(item.get("value", "")).strip() for item in tag.get("attributes", []) if isinstance(item, dict)}
-        subject, action, phase = values.get("subject_track_id", ""), values.get("action", ""), values.get("phase", "")
-        rise_from = values.get("rise_from", "")
-        if subject not in track_ids:
-            raise ValueError(f"{path}: action_event refers to absent person track {subject!r}")
-        if action not in {"fall", "sit_down", "lie_down", "rise"}:
-            raise ValueError(f"{path}: invalid action {action!r}")
-        if phase not in {"start", "end", "touch_floor"}:
-            raise ValueError(f"{path}: invalid phase {phase!r}")
+        values = attributes(tag)
+        action, phase = values.get("action"), values.get("phase")
         frame = int(tag["frame"])
-        if not 0 <= frame < n_frames:
-            raise ValueError(f"{path}: action_event outside video at frame {frame}")
-        tags[(subject, action)].append((frame, phase, rise_from))
-
-    for (subject, action), boundaries in sorted(tags.items()):
-        boundaries.sort()
-        expected_end = "touch_floor" if action == "fall" else "end"
-        if len(boundaries) % 2:
-            raise ValueError(f"{path}: action {action} for track {subject} has no paired boundary")
-        for index in range(0, len(boundaries), 2):
-            start, end = boundaries[index:index + 2]
-            if start[1] != "start" or end[1] != expected_end or start[0] >= end[0]:
-                raise ValueError(f"{path}: expected start->{expected_end} for {action}, track {subject}")
-            if action == "rise" and (start[2] not in {"floor", "chair", "bed", "other"} or start[2] != end[2]):
-                raise ValueError(f"{path}: rise must have identical rise_from on both boundaries")
-            if action != "rise" and (start[2] != "n/a" or end[2] != "n/a"):
-                raise ValueError(f"{path}: {action} must use rise_from=n/a")
-            record: dict[str, object] = {
-                "subject_track_id": subject,
-                "action": action,
-                "start_action_frame": start[0],
-            }
-            if action == "fall":
-                record["touch_floor_frame"] = end[0]
-            else:
-                record["end_action_frame"] = end[0]
-            if action == "rise":
-                record["rise_from"] = start[2]
-            actions.append(record)
-
-    actions.sort(key=lambda item: int(item["start_action_frame"]))
+        if action not in allowed or phase not in {"start", "end", "touch_floor"} or not 0 <= frame < n_frames:
+            raise ValueError(f"{path}: invalid action_event at frame {frame}")
+        if phase in boundaries:
+            raise ValueError(f"{path}: duplicate phase {phase}; expected one target action")
+        boundaries[phase] = (frame, values)
+        action_names.add(action)
+    if len(action_names) != 1 or "start" not in boundaries:
+        raise ValueError(f"{path}: expected one target action with start")
+    action = action_names.pop()
+    if "end" not in boundaries:
+        boundaries["end"] = (n_frames - 1, {})
+    if action != "fall" and "touch_floor" in boundaries:
+        raise ValueError(f"{path}: non-fall has touch_floor")
+    start, values = boundaries["start"]
+    record = {"action": action, "start_action_frame": start}
+    for phase, field in (("touch_floor", "touch_floor_frame"), ("end", "end_action_frame")):
+        if phase in boundaries:
+            frame = boundaries[phase][0]
+            if frame <= start:
+                raise ValueError(f"{path}: {phase} must follow start")
+            record[field] = frame
+    if "end" in boundaries and "touch_floor" in boundaries and boundaries["touch_floor"][0] > boundaries["end"][0]:
+        raise ValueError(f"{path}: touch_floor follows end")
+    if action == "fall":
+        for field, options in (("fall_direction", {"forward", "backward", "left", "right", "unknown"}), ("fall_origin", {"standing", "chair", "bed", "other", "unknown"})):
+            if values.get(field) not in options:
+                raise ValueError(f"{path}: invalid {field} on start")
+            record[field] = values[field]
+    actions = [record]
     presence: list[dict[str, object]] = []
     range_start, range_key = 0, None
     for frame in range(n_frames + 1):
@@ -156,6 +152,7 @@ def parse_json(path: Path, clip_id: str, n_frames: int, width: int, height: int)
         key = (
             bool(boxes), len(boxes),
             any(box["xtl"] <= 0 or box["ytl"] <= 0 or box["xbr"] >= width or box["ybr"] >= height for box in boxes),
+            max((box["occlusion"] for box in boxes), key=lambda value: {"none": 0, "partial": 1, "heavy": 2}[value], default="none"),
         )
         if range_key is None:
             range_key = key
@@ -166,53 +163,115 @@ def parse_json(path: Path, clip_id: str, n_frames: int, width: int, height: int)
                 "present": range_key[0],
                 "person_count": range_key[1],
                 "truncated": range_key[2],
+                "occlusion": range_key[3],
             })
             range_start, range_key = frame, key
     return actions, presence
 
 
-def build_dataset(name: str, check: bool) -> None:
+def attributes(item: dict) -> dict[str, str]:
+    return {str(a["name"]): str(a["value"]).strip() for a in item.get("attributes", [])}
+
+
+def clip_info(path: Path, actions: list[dict], n_frames: int, fps: float) -> dict:
+    payload = load_annotation(path)
+    tags = [tag for tag in payload["tags"] if tag.get("label") == "clip_info"]
+    if len(tags) != 1:
+        raise ValueError(f"{path}: expected one clip_info")
+    info = attributes(tags[0])
+    choices = {
+        "label": {"true", "false", "unknown"},
+        "capture_mode": {"rgb", "ir"},
+        "lighting": {"daylight", "artificial", "mixed", "low_light", "backlit"},
+        "distance": {"close", "medium", "far"},
+        "people": {"zero", "one", "two", "three_plus"},
+    }
+    for field, options in choices.items():
+        if info.get(field) not in options:
+            raise ValueError(f"{path}: invalid clip_info.{field}")
+    distractors = info.get("distractors", "").split("|")
+    if not set(distractors) <= {"none", "furniture", "reflection", "screen_or_poster", "animal", "other_person", "person_like_object"} or len(set(distractors)) != len(distractors) or ("none" in distractors and len(distractors) > 1):
+        raise ValueError(f"{path}: invalid distractors")
+    expected = "true" if actions[0]["action"] == "fall" else "false"
+    if info["label"] not in {expected, "unknown"}:
+        raise ValueError(f"{path}: label disagrees with target action")
+    worst = 0
+    levels = {"none": 0, "partial": 1, "heavy": 2}
+    for track in payload["tracks"]:
+        if track.get("label") != "person":
+            continue
+        current = attributes(track).get("occlusion")
+        last, run = None, 0
+        shapes = sorted(track["shapes"], key=lambda x: int(x["frame"]))
+        by_frame = {int(shape["frame"]): shape for shape in shapes}
+        outside = True
+        for frame in range(n_frames):
+            if frame in by_frame:
+                shape = by_frame[frame]
+                current = attributes(shape).get("occlusion", current)
+                outside = shape.get("outside", False)
+            if current not in levels and not outside:
+                raise ValueError(f"{path}: person track missing occlusion")
+            level = levels.get(current, 0) if not outside else 0
+            run = run + 1 if level == last else 1
+            last = level
+            if run >= fps:
+                worst = max(worst, level)
+    return {field: info[field] for field in SCENARIO_FIELDS if field != "occlusion"} | {"occlusion": list(levels)[worst]}
+
+
+def prepare_dataset(name: str, source_id: str | None) -> tuple[list, dict]:
     dataset = DATA_ROOT / name
-    videos, annotations = dataset / "videos", dataset / "annotations"
     existing = read_manifest(dataset / "manifest.csv")
     manifest, events = [], {}
-    skipped: list[str] = []
-    video_paths = sorted(videos.glob("*.mp4"))
-    if not video_paths:
+    videos = sorted((dataset / "videos").glob("*.mp4"))
+    if not videos:
         raise ValueError(f"{dataset}: no MP4 files")
-    for video in video_paths:
+    for video in videos:
         clip_id = video.stem
-        annotation = annotations / f"{clip_id}.json"
+        annotation = dataset / "annotations" / f"{clip_id}.json"
         if not annotation.is_file():
-            skipped.append(clip_id)
-            print(f"[SKIP] {name}: {clip_id} has no annotations JSON")
-            continue
+            raise ValueError(f"{video}: missing annotation")
         fps, n_frames, width, height = video_metadata(video)
-        clip_actions, clip_presence = parse_json(annotation, clip_id, n_frames, width, height)
-        previous = existing.get(clip_id, {})
-        scenario = {
-            field: previous.get(field, "")
-            for field in SCENARIO_FIELDS
-        }
-        manifest.append({"clip_id": clip_id, "video_file": video.name, "fps": f"{fps:.9g}", "n_frames": n_frames, **scenario})
-        events[clip_id] = {"actions": clip_actions, "presence": clip_presence}
-    if not manifest:
-        raise ValueError(f"{dataset}: no clips with CVAT annotations JSON")
-    if check:
-        print(f"[OK] {name}: clips={len(manifest)}, actions={sum(len(item['actions']) for item in events.values())}")
-        return
-    write_csv(dataset / "manifest.csv", MANIFEST_FIELDS, manifest)
-    (dataset / "actions.json").write_text(
-        json.dumps({"schema_version": 1, "clips": events}, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    print(f"[WRITE] {name}: clips={len(manifest)}, actions={sum(len(item['actions']) for item in events.values())}, skipped={len(skipped)}")
+        actions, presence = parse_json(annotation, clip_id, n_frames, width, height)
+        info = clip_info(annotation, actions, n_frames, fps)
+        source = source_id if source_id is not None else existing.get(clip_id, {}).get("source_id", "")
+        if source:
+            sources = read_sources()
+            if source not in sources:
+                raise ValueError(f"{clip_id}: unknown source_id={source}")
+        manifest.append(dict.fromkeys(MANIFEST_FIELDS, "") | {
+            "clip_id": clip_id, "video_file": video.name, "source_id": source,
+            "fps": f"{fps:.9g}", "n_frames": n_frames, "width": width, "height": height, **info,
+        })
+        events[clip_id] = {"actions": actions, "presence": presence}
+    return manifest, events
+
+
+def read_sources() -> set[str]:
+    with (DATA_ROOT / "sources.csv").open(encoding="utf-8-sig", newline="") as stream:
+        return {row["source_id"] for row in csv.DictReader(stream)}
 
 
 def main() -> int:
     args = arguments()
-    for dataset in (("fall", "adl") if args.dataset == "all" else (args.dataset,)):
-        build_dataset(dataset, args.check)
+    seen = set()
+    for video in DATA_ROOT.glob("*/videos/*.mp4"):
+        key = video.stem.casefold()
+        if key in seen:
+            raise ValueError(f"Duplicate clip_id: {video.stem}")
+        seen.add(key)
+    names = ("fall", "adl") if args.dataset == "all" else (args.dataset,)
+    prepared = [(name, *prepare_dataset(name, args.source_id)) for name in names]
+    for name, manifest, events in prepared:
+        if not args.check:
+            dataset = DATA_ROOT / name
+            write_csv(dataset / "manifest.csv", MANIFEST_FIELDS, manifest)
+            (dataset / "actions.json").write_text(
+                json.dumps({"schema_version": 2, "clips": events}, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        print(f"[{'OK' if args.check else 'WRITE'}] {name}: clips={len(manifest)}, actions={len(events)}")
     return 0
 
 

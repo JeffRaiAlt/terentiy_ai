@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import math
 import re
 import tomllib
 from dataclasses import dataclass
@@ -202,6 +203,21 @@ class ZoneBindingConfig:
 
 
 @dataclass(frozen=True)
+class MonitoringConfig:
+    detection_loss_timeout_seconds: int = 20
+    zone_boundary_margin_percent: float = 3.0
+    observation_timeout_seconds: float = 30.0
+
+    def __post_init__(self) -> None:
+        if type(self.detection_loss_timeout_seconds) is not int or self.detection_loss_timeout_seconds <= 0:
+            raise ValueError("monitoring.detection_loss_timeout_seconds must be a positive integer")
+        if type(self.zone_boundary_margin_percent) not in (int, float) or not 0 <= self.zone_boundary_margin_percent <= 100:
+            raise ValueError("monitoring.zone_boundary_margin_percent must be between 0 and 100")
+        if type(self.observation_timeout_seconds) not in (int, float) or not math.isfinite(self.observation_timeout_seconds) or self.observation_timeout_seconds <= 0:
+            raise ValueError("monitoring.observation_timeout_seconds must be positive and finite")
+
+
+@dataclass(frozen=True)
 class ServerSettings:
     """Полная неизменяемая конфигурация одного запуска server-процесса."""
     logging: LoggingConfig
@@ -215,6 +231,7 @@ class ServerSettings:
     ml: MlConfig
     clips: ClipCommandConfig
     zones: ZoneBindingConfig
+    monitoring: MonitoringConfig = MonitoringConfig()
 
     @classmethod
     def from_file(cls, path: str | Path) -> ServerSettings:
@@ -362,6 +379,7 @@ class ServerSettings:
                 before_seconds=float(_positive(float(clips.get("before_seconds", 15)), "clips.before_seconds", zero_allowed=True)),
                 after_seconds=float(_positive(float(clips.get("after_seconds", 15)), "clips.after_seconds", zero_allowed=True)),
             ),
+            monitoring=MonitoringConfig(**data.get("monitoring", {})),
             zones=ZoneBindingConfig(
                 max_zones_per_camera=int(_positive(int(zones.get("max_zones_per_camera", 10)), "zones.max_zones_per_camera")),
                 required_observations=int(_positive(int(zones.get("required_observations", 6)), "zones.required_observations")),

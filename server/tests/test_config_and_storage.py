@@ -146,16 +146,20 @@ class ServerSettingsTests(unittest.TestCase):
         with (
             patch("terentiy_server.ml.providers.UltralyticsPersonDetector", return_value="person-yolo") as yolo_person,
             patch("terentiy_server.ml.providers.OnnxRtmdetPersonDetector", return_value="person-rtmdet") as rtmdet,
+            patch("terentiy_server.ml.providers.OnnxDFinePersonDetector", return_value="person-dfine") as dfine,
+            patch("terentiy_server.ml.providers.RFDetrLargePersonDetector", return_value="person-rfdetr-large") as rfdetr,
             patch("terentiy_server.ml.providers.UltralyticsPoseDetector", return_value="pose-yolo") as yolo_pose,
             patch("terentiy_server.ml.providers.MediaPipePoseDetector", return_value="pose-mediapipe") as mediapipe,
             patch("terentiy_server.ml.providers.OnnxRtmposeDetector", return_value="pose-rtmpose") as rtmpose,
         ):
-            self.assertEqual("person-yolo", create_person_detector(settings.ml.person, "cpu"))
+            self.assertEqual("person-yolo", create_person_detector(replace(settings.ml.person, provider=PersonProvider.ULTRALYTICS), "cpu"))
+            self.assertEqual("person-dfine", create_person_detector(replace(settings.ml.person, provider=PersonProvider.DFINE), "cpu"))
+            self.assertEqual("person-rfdetr-large", create_person_detector(replace(settings.ml.person, provider=PersonProvider.RFDETR_LARGE), "cpu"))
             self.assertEqual("person-rtmdet", create_person_detector(replace(settings.ml.person, provider=PersonProvider.RTMDET), "cpu"))
             self.assertEqual("pose-yolo", create_pose_detector(settings.ml.pose, "cpu"))
             self.assertEqual("pose-mediapipe", create_pose_detector(replace(settings.ml.pose, provider=PoseProvider.MEDIAPIPE), "cpu"))
             self.assertEqual("pose-rtmpose", create_pose_detector(replace(settings.ml.pose, provider=PoseProvider.ONNX_RTMPOSE), "cpu"))
-        self.assertTrue(all(mock.called for mock in (yolo_person, rtmdet, yolo_pose, mediapipe, rtmpose)))
+        self.assertTrue(all(mock.called for mock in (yolo_person, rtmdet, dfine, rfdetr, yolo_pose, mediapipe, rtmpose)))
 
     def test_runtime_configuration_rejects_sqlite(self) -> None:
         project = Path(__file__).resolve().parents[1]

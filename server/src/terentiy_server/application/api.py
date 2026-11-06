@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from terentiy_server.domain.types import PrincipalType
 from terentiy_server.application.common import ServiceError, parse_multipart_metadata
-from terentiy_server.application.service_interfaces import AgentService, IdentityService, MobileService, ZoneService
+from terentiy_server.application.service_interfaces import AgentService, IdentityService, MobileService, NotificationService, ZoneService
 
 
 class MobileActivationRequest(BaseModel):
@@ -55,6 +55,7 @@ def create_http_app(
     mobile: MobileService,
     zones: ZoneService,
     database_ready: Callable[[], bool],
+    notifications: NotificationService,
 ) -> FastAPI:
     """Собрать HTTP-приложение из уже созданных сервисов.
 
@@ -210,6 +211,15 @@ def create_http_app(
     ) -> dict[str, Any]:
         return mobile.current_frame(mobile_id, agent_id, camera_id)
 
+    @app.get("/api/v1/mobile/events")
+    def pending_events(limit: int = 100, mobile_id: str = Depends(mobile_principal)) -> JSONResponse:
+        return JSONResponse(content=notifications.pending(mobile_id, limit), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/mobile/events/{event_id}/acknowledgement", status_code=204)
+    def acknowledge_event(event_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:
+        notifications.acknowledge(mobile_id, event_id)
+        return Response(status_code=204)
+
     @app.get("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones")
     def list_zones(agent_id: str, camera_id: str, mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
         return zones.list_zones(mobile_id, agent_id, camera_id)
@@ -229,6 +239,14 @@ def create_http_app(
     @app.patch("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}")
     def patch_zone(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
         return zones.patch_zone(mobile_id, agent_id, camera_id, zone_id, body)
+
+    @app.post("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/monitoring/enable")
+    def enable_zone_monitoring(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.enable_monitoring(mobile_id, agent_id, camera_id, zone_id, body)
+
+    @app.post("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}/monitoring/disable")
+    def disable_zone_monitoring(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.disable_monitoring(mobile_id, agent_id, camera_id, zone_id, body)
 
     @app.delete("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}", status_code=204)
     def delete_zone(agent_id: str, camera_id: str, zone_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:

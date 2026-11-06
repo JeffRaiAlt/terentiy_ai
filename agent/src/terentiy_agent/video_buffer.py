@@ -63,6 +63,18 @@ class SegmentedVideoBuffer:
         self._size: tuple[int, int] | None = None
         self._frame_times: list[datetime] = []
         self._lock = threading.RLock()
+        self._recording_started_at: datetime | None = None
+        self._recorded_until: datetime | None = None
+
+    @property
+    def recording_started_at(self) -> datetime | None:
+        with self._lock:
+            return self._recording_started_at
+
+    @property
+    def recorded_until(self) -> datetime | None:
+        with self._lock:
+            return self._recorded_until
 
     def append(self, image: Any, captured_at: datetime) -> None:
         """Append a newly decoded camera frame to the current segment."""
@@ -83,6 +95,9 @@ class SegmentedVideoBuffer:
             self._writer.write(image)
             self._last_at = captured_at
             self._frame_times.append(captured_at)
+            if self._recording_started_at is None:
+                self._recording_started_at = captured_at
+            self._recorded_until = captured_at
 
     def seal(self) -> None:
         """Finish the live segment so a command can include its latest frames."""
@@ -170,13 +185,20 @@ class SegmentedVideoBuffer:
             for value in segment.frame_times
             if start_at <= parse_timestamp(value) <= end_at
         )
-        # 2.5 frame periods accepts normal scheduler jitter but rejects a lost
-        # recorder interval, a retained-buffer hole, or legacy segments without
-        # per-frame timing metadata.
-        tolerance = timedelta(seconds=2.5 / self.config.fps)
+        # Codec FPS is not the measured camera cadence. Allow bounded RTSP and
+        # scheduler jitter while still rejecting holes and missing metadata.
+        tolerance = timedelta(seconds=max(
+            2.5 / self.config.fps,
+            getattr(self.config, "maximum_frame_gap_seconds", 0.3),
+        ))
         if not frame_times or frame_times[0] > start_at + tolerance or frame_times[-1] < end_at - tolerance:
+            LOGGER.warning("Clip boundary coverage missing | requested=%s..%s | available=%s..%s", start_at, end_at, frame_times[0] if frame_times else None, frame_times[-1] if frame_times else None)
             return False
-        return all(current - previous <= tolerance for previous, current in zip(frame_times, frame_times[1:]))
+        largest_gap = max((current - previous for previous, current in zip(frame_times, frame_times[1:])), default=timedelta())
+        if largest_gap > tolerance:
+            LOGGER.warning("Clip contains recording gap | gap_seconds=%.3f | tolerance_seconds=%.3f", largest_gap.total_seconds(), tolerance.total_seconds())
+            return False
+        return True
 
     def cleanup(self, now: datetime | None = None) -> None:
         """Enforce both retention time and maximum disk consumption."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, true
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from terentiy_server.persistence.entities.base import Base
@@ -26,8 +26,9 @@ class Zone(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     # enabled — пользовательский переключатель зоны. revision меняется при любой
     # правке зоны (optimistic lock для PATCH); version — только при смене разметки.
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    enabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ZoneRule(Base):
@@ -37,6 +38,7 @@ class ZoneRule(Base):
     __table_args__ = (
         UniqueConstraint("zone_id", "position", name="uq_zone_rules_position"),
         CheckConstraint("trigger_kind IN ('enter', 'exit')", name="ck_zone_rules_trigger"),
+        CheckConstraint("hold_seconds >= 0", name="ck_zone_rules_hold_seconds"),
         CheckConstraint(
             "(active_from IS NULL AND active_to IS NULL AND time_zone IS NULL)"
             " OR (active_from IS NOT NULL AND active_to IS NOT NULL AND time_zone IS NOT NULL AND active_from <> active_to)",
@@ -51,6 +53,7 @@ class ZoneRule(Base):
     active_from: Mapped[str | None] = mapped_column(String(5))
     active_to: Mapped[str | None] = mapped_column(String(5))
     time_zone: Mapped[str | None] = mapped_column(String(64))
+    hold_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class ZoneBinding(Base):

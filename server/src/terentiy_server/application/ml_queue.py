@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
 from terentiy_server.application.common import utc_iso, utc_now
 from terentiy_server.application.repositories import CommandRecord, FallEventRecord, FrameRecord, MlJobRecord
-from terentiy_server.application.service_interfaces import MediaService, MlWorkItem, ZoneFrameService
+from terentiy_server.application.service_interfaces import FrameMonitoringService, MediaService, MlWorkItem, ZoneFrameService
 from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
+from terentiy_server.application.monitoring_records import MonitoringEventRecord
+from terentiy_server.application.monitoring_interruptions import interrupt_observations
 from terentiy_server.config.settings import ClipCommandConfig, WorkerConfig
 from terentiy_server.domain.types import AgentCommandStatus, AgentCommandType, FallEventStatus, MlJobStatus
 
@@ -16,8 +19,9 @@ from terentiy_server.domain.types import AgentCommandStatus, AgentCommandType, F
 class SqlAlchemyMlQueueService:
     """Use-case worker-а; транзакцией и хранением владеет Unit of Work."""
 
-    def __init__(self, uows: UnitOfWorkFactory, storage: MediaService, worker: WorkerConfig, clips: ClipCommandConfig, worker_id: str, zone_frames: ZoneFrameService) -> None:
+    def __init__(self, uows: UnitOfWorkFactory, storage: MediaService, worker: WorkerConfig, clips: ClipCommandConfig, worker_id: str, zone_frames: ZoneFrameService, monitoring: FrameMonitoringService) -> None:
         self.uows, self.storage, self.worker, self.clips, self.worker_id, self.zone_frames = uows, storage, worker, clips, worker_id, zone_frames
+        self.monitoring = monitoring
 
     def claim_next(self) -> MlWorkItem | None:
         with self.uows() as uow:
@@ -35,35 +39,46 @@ class SqlAlchemyMlQueueService:
     def complete(self, item: MlWorkItem, analysis: dict[str, Any], *, fall_detected: bool) -> dict[str, str | None]:
         with self.uows() as uow:
             job, frame = self._owned_job(uow, item)
+            uow.monitoring.lock_camera(frame.agent_id)
             uow.frames.set_frame_analysis(frame.id, analysis)
             uow.jobs.save_job(replace(job, status=MlJobStatus.COMPLETED, completed_at=utc_now(), error_message=None))
             self.zone_frames.process(replace(frame, analysis=analysis), analysis, uow.zones)
+            self.monitoring.process(frame, analysis, uow)
             if not fall_detected:
                 return {"event_id": None, "command_id": None}
-            event = uow.events.event_for_frame(frame.id)
-            if event is not None:
-                command = uow.commands.command_for_event(event.id)
-                return {"event_id": event.id, "command_id": command.id if command else None}
-            media = uow.frames.media(frame.media_id)
-            if media is None:
-                raise RuntimeError(f"Frame media is missing: {frame.media_id}")
-            event_id, command_id, now = str(uuid4()), str(uuid4()), utc_now()
-            uow.events.save_event(FallEventRecord(
-                id=event_id, agent_id=frame.agent_id, frame_id=frame.id,
-                captured_at=frame.captured_at, status=FallEventStatus.CONFIRMED,
-                analysis=analysis, clip_media_id=None, created_at=now,
-            ))
-            payload: dict[str, Any] = {"event_id": event_id, "captured_at": utc_iso(frame.captured_at), "before_seconds": self.clips.before_seconds, "after_seconds": self.clips.after_seconds}
-            if media.metadata.get("source_video_name"):
-                payload.update({key: media.metadata.get(key) for key in ("source_video_name", "source_video_started_at_seconds", "source_video_ended_at_seconds", "source_video_offset_seconds")})
-            uow.commands.save_command(CommandRecord(
-                id=command_id, agent_id=frame.agent_id, event_id=event_id,
-                type=AgentCommandType.UPLOAD_CLIP, payload=payload,
-                status=AgentCommandStatus.PENDING, result=None, error_code=None,
-                error_message=None, created_at=now, delivered_at=None,
-                acknowledged_at=None,
-            ))
-            return {"event_id": event_id, "command_id": command_id}
+            return self._fall_event(uow, frame, analysis)
+
+    def _fall_event(self, uow: ServerUnitOfWork, frame: FrameRecord, analysis: dict[str, Any]) -> dict[str, str | None]:
+        event = uow.events.event_for_frame(frame.id)
+        if event is not None:
+            command = uow.commands.command_for_event(event.id)
+            return {"event_id": event.id, "command_id": command.id if command else None}
+        event_id, now = str(uuid4()), utc_now()
+        uow.events.save_event(FallEventRecord(
+            id=event_id, agent_id=frame.agent_id, frame_id=frame.id,
+            captured_at=frame.captured_at, status=FallEventStatus.CONFIRMED,
+            analysis=analysis, clip_media_id=None, created_at=now,
+        ))
+        agent = uow.agents.agent(frame.agent_id)
+        uow.monitoring.save_event(MonitoringEventRecord(event_id, agent.household_id, frame.agent_id, frame.camera_id, "fall", frame.captured_at, {"frame_id": frame.id, "frame_media_id": frame.media_id}))
+        command_id = self._clip_command(uow, frame, event_id, now)
+        return {"event_id": event_id, "command_id": command_id}
+
+    def _clip_command(self, uow: ServerUnitOfWork, frame: FrameRecord, event_id: str, now: datetime) -> str:
+        media = uow.frames.media(frame.media_id)
+        if media is None:
+            raise RuntimeError(f"Frame media is missing: {frame.media_id}")
+        command_id = str(uuid4())
+        payload: dict[str, Any] = {"event_id": event_id, "captured_at": utc_iso(frame.captured_at), "before_seconds": self.clips.before_seconds, "after_seconds": self.clips.after_seconds}
+        if media.metadata.get("source_video_name"):
+            payload.update({key: media.metadata.get(key) for key in ("source_video_name", "source_video_started_at_seconds", "source_video_ended_at_seconds", "source_video_offset_seconds")})
+        uow.commands.save_command(CommandRecord(
+            id=command_id, agent_id=frame.agent_id, event_id=event_id,
+            type=AgentCommandType.UPLOAD_CLIP, payload=payload,
+            status=AgentCommandStatus.PENDING, result=None, error_code=None,
+            error_message=None, created_at=now, delivered_at=None, acknowledged_at=None,
+        ))
+        return command_id
 
     def fail(self, item: MlWorkItem, error: str) -> None:
         with self.uows() as uow:
@@ -71,6 +86,7 @@ class SqlAlchemyMlQueueService:
             if job is None or frame is None:
                 return
             if job.attempts >= self.worker.max_attempts:
+                interrupt_observations(uow, frame.agent_id, frame.captured_at)
                 job = replace(job, status=MlJobStatus.FAILED, completed_at=utc_now())
             else:
                 job = replace(job, status=MlJobStatus.QUEUED)

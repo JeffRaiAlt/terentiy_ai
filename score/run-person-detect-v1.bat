@@ -31,19 +31,22 @@ set "PATH=%TORCH_LIB%;%CUDA_RUNTIME_BIN%;%CUDNN_RUNTIME_BIN%;%PATH%"
 
 "%REPOSITORY_DIRECTORY%\server\.venv\Scripts\python.exe" "%SCORE_DIRECTORY%person-detect\runner.py" ^
   --config "%SCORE_DIRECTORY%person-detect\config\V1\score.toml" ^
-  --clip-set "%SCORE_DIRECTORY%person-detect\config\V1\h1_presence_v1.txt" %* > "%RUN_OUTPUT_FILE%"
+  --clip-set "%SCORE_DIRECTORY%person-detect\config\V1\h1_presence_v1.txt" --run-path-file "%RUN_OUTPUT_FILE%" %*
 set "RUNNER_EXIT_CODE=%ERRORLEVEL%"
-type "%RUN_OUTPUT_FILE%"
-
 if not "%RUNNER_EXIT_CODE%" == "0" (
-  del /q "%RUN_OUTPUT_FILE%"
+  if exist "%RUN_OUTPUT_FILE%" del /q "%RUN_OUTPUT_FILE%"
   exit /b %RUNNER_EXIT_CODE%
 )
 
-set /p "RUN_DIRECTORY=" < "%RUN_OUTPUT_FILE%"
-del /q "%RUN_OUTPUT_FILE%"
+set "RUN_DIRECTORY="
+if exist "%RUN_OUTPUT_FILE%" set /p "RUN_DIRECTORY=" < "%RUN_OUTPUT_FILE%"
 if not defined RUN_DIRECTORY (
   echo Runner did not return a run directory.
+  exit /b 1
+)
+del /q "%RUN_OUTPUT_FILE%"
+if not exist "%RUN_DIRECTORY%\run.json" (
+  echo [person-detect] Completed run metadata was not found: "%RUN_DIRECTORY%\run.json"
   exit /b 1
 )
 

@@ -142,6 +142,7 @@ class VideoBufferConfig:
     max_size_mb: int
     fps: float
     codec: str
+    maximum_frame_gap_seconds: float = 0.3
 
 
 @dataclass(frozen=True)
@@ -332,6 +333,10 @@ class AgentSettings:
                     float(video_buffer.get("fps", 15)), "video_buffer.fps"
                 )),
                 codec=codec,
+                maximum_frame_gap_seconds=float(_positive(
+                    float(video_buffer.get("maximum_frame_gap_seconds", 0.3)),
+                    "video_buffer.maximum_frame_gap_seconds",
+                )),
             ),
             commands=CommandConfig(
                 poll_interval_seconds=float(_positive(

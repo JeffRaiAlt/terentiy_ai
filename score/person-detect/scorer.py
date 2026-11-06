@@ -224,7 +224,7 @@ def render_settings_table(metadata: dict[str, Any], bbox_iou_threshold: float) -
         ("Provider", detector["provider"]),
         ("Файл весов", Path(detector["weights"]).name),
         ("Confidence threshold", detector["confidence_threshold"]),
-        ("NMS IoU threshold", detector["iou_threshold"]),
+        ("NMS IoU threshold", "не используется" if detector["provider"] in {"dfine", "rfdetr_large"} else detector["iou_threshold"]),
         ("Размер входа", detector["image_size"]),
         ("IoU threshold оценки", bbox_iou_threshold),
         ("Запуск", metadata["created_at"]),

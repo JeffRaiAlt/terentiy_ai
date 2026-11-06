@@ -84,16 +84,19 @@ tracking_recovery_ambiguity_margin = 0.15
 fall_cooldown_seconds = 30
 
 [ml.person]
-# Провайдер person detector-а: ultralytics или rtmdet.
-provider = "ultralytics"
+# Провайдер person detector-а: ultralytics, rtmdet, dfine или rfdetr_large.
+# Для D-FINE: provider = "dfine", weights = "/models/dfine_m_coco.onnx".
+# Для RF-DETR Large: provider = "rfdetr_large", weights = "/models/rf-detr-large-2026.pth", image_size = 704.
+provider = "${TERENTIY_PERSON_PROVIDER:-ultralytics}"
 # Путь к весам person detector-а.
-weights = "/models/yolo26m.pt"
+weights = "${TERENTIY_PERSON_WEIGHTS:-/models/yolo26m.pt}"
 # Минимальная уверенность bbox человека.
 confidence_threshold = 0.25
 # IoU-порог подавления дублирующих bbox (NMS) у detector-а.
+# D-FINE и RF-DETR не используют NMS и игнорируют этот порог.
 iou_threshold = 0.45
 # Размер входа модели в пикселях.
-image_size = 640
+image_size = "${TERENTIY_PERSON_IMAGE_SIZE:-640}"
 
 [ml.pose]
 # Провайдер позы: ultralytics, mediapipe или onnx_rtmpose.
@@ -133,3 +136,11 @@ max_zones_per_camera = 10
 required_observations = 6
 session_timeout_seconds = 60
 evaluator_version = "zone-evaluator-v1"
+
+[monitoring]
+# Общие пороги для всех камер. Занятость и отсутствие детекции учитываются отдельно.
+detection_loss_timeout_seconds = 20
+# Процент меньшей стороны прямоугольника, охватывающего зону, в пикселях.
+zone_boundary_margin_percent = 3.0
+# Максимальный возраст результата/разрыв наблюдений; после него задержка сбрасывается.
+observation_timeout_seconds = 30.0
