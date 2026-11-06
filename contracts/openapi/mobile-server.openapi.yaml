@@ -224,9 +224,11 @@ paths:
       tags: [Zones]
       summary: Создать зону перед дверью без привязки
       description: |
-        Создаёт только полигон на полу и его опорный кадр. Новая зона имеет
-        состояние draft и не даёт результатов наблюдения до перехода сессии
-        привязки в bound. Полигон задан в нормализованных координатах reference_frame_id.
+        Создаёт полигон на полу, его опорный кадр, переключатель и условия
+        тревоги. Новая зона имеет состояние draft и не даёт результатов
+        наблюдения до перехода сессии привязки в bound. Полигон задан
+        в нормализованных координатах reference_frame_id. Без enabled зона
+        включена; без rules получает одно правило: тревога при входе, всегда.
       operationId: createZone
       security: [{ bearerAuth: [] }]
       parameters:
@@ -273,9 +275,10 @@ paths:
       tags: [Zones]
       summary: Заменить разметку зоны перед дверью
       description: |
-        Требуется текущая версия. Изменение полигона или опорного кадра
-        аннулирует привязку и переводит зону в draft; затем клиент
-        запускает новую сессию привязки.
+        Полная перерисовка. Требуется текущая версия. Изменение полигона или
+        опорного кадра аннулирует привязку и переводит зону в draft; затем
+        клиент запускает новую сессию привязки. Переключатель и правила этим
+        методом не меняются — для них и для частичной правки служит PATCH.
       operationId: updateZone
       security: [{ bearerAuth: [] }]
       parameters:
@@ -301,6 +304,53 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '422': { $ref: '#/components/responses/ServiceError' }
+    patch:
+      tags: [Zones]
+      summary: Изменить часть зоны
+      description: |
+        Меняется только переданное. Требуется текущий revision — иначе
+        409 zone_revision_conflict.
+
+        polygon и reference_frame_id передаются только вместе: это перерисовка.
+        Она требует текущего кадра камеры, увеличивает version, аннулирует
+        привязку и переводит зону в draft; во время сессии привязки —
+        409 zone_binding_in_progress.
+
+        name, enabled и rules привязку и version не меняют и допустимы во
+        время сессии привязки. rules заменяет список правил целиком; rule_id
+        прежнего правила сохраняет его идентификатор.
+
+        Любое изменение увеличивает revision. Тело только с revision ничего
+        не меняет и возвращает зону.
+      operationId: patchZone
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AgentId'
+        - $ref: '#/components/parameters/CameraId'
+        - $ref: '#/components/parameters/ZoneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ZonePatchRequest' }
+      responses:
+        '200':
+          description: Зона после изменения.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Zone' }
+        '401': { $ref: '#/components/responses/ServiceError' }
+        '404': { $ref: '#/components/responses/ServiceError' }
+        '409':
+          description: zone_revision_conflict или zone_binding_in_progress.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: invalid_request, invalid_zone или invalid_reference_frame.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
     delete:
       tags: [Zones]
       summary: Удалить зону перед дверью
@@ -587,6 +637,76 @@ components:
           type: string
           format: uuid
           description: Неизменяемый кадр, полученный через current-frame до начала разметки.
+        enabled:
+          type: boolean
+          default: true
+          description: Переключатель зоны. Выключенная зона хранится, но тревог не даёт.
+        rules:
+          type: array
+          maxItems: 5
+          items: { $ref: '#/components/schemas/ZoneRuleRequest' }
+          description: Условия тревоги. Без поля — одно правило «вход, всегда»; пустой список — тревог нет.
+    ZonePatchRequest:
+      type: object
+      additionalProperties: false
+      required: [revision]
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+          description: revision зоны, которую пользователь видит на экране.
+        name: { type: string, minLength: 1, maxLength: 40 }
+        polygon: { $ref: '#/components/schemas/ZonePolygon' }
+        reference_frame_id:
+          type: string
+          format: uuid
+          description: Текущий кадр камеры; только вместе с polygon.
+        enabled: { type: boolean }
+        rules:
+          type: array
+          maxItems: 5
+          items: { $ref: '#/components/schemas/ZoneRuleRequest' }
+      dependentRequired:
+        polygon: [reference_frame_id]
+        reference_frame_id: [polygon]
+    ZoneRuleRequest:
+      type: object
+      additionalProperties: false
+      required: [trigger]
+      properties:
+        rule_id:
+          type: string
+          format: uuid
+          description: Только в PATCH — сохранить идентификатор существующего правила этой зоны.
+        trigger: { $ref: '#/components/schemas/ZoneRuleTrigger' }
+        schedule: { $ref: '#/components/schemas/ZoneSchedule' }
+    ZoneRule:
+      type: object
+      required: [rule_id, trigger]
+      properties:
+        rule_id: { type: string, format: uuid }
+        trigger: { $ref: '#/components/schemas/ZoneRuleTrigger' }
+        schedule: { $ref: '#/components/schemas/ZoneSchedule' }
+    ZoneRuleTrigger:
+      type: string
+      enum: [enter, exit]
+      description: enter — человек вошёл в зону; exit — человек вышел из зоны.
+    ZoneSchedule:
+      type: object
+      additionalProperties: false
+      required: [from, to, time_zone]
+      description: |
+        Ежедневный промежуток, когда правило действует. Нет schedule — правило
+        действует всегда. Если to раньше from, промежуток идёт через полночь
+        (22:00–07:00 — до 07:00 следующего дня). from входит в промежуток,
+        to — нет; from и to не совпадают.
+      properties:
+        from: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', example: '22:00' }
+        to: { type: string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$', example: '07:00' }
+        time_zone:
+          type: string
+          example: Europe/Moscow
+          description: Часовой пояс IANA, в котором заданы from и to.
     ZoneUpdateRequest:
       type: object
       additionalProperties: false
@@ -600,7 +720,7 @@ components:
         version: { type: integer, minimum: 1 }
     Zone:
       type: object
-      required: [zone_id, agent_id, camera_id, name, polygon, reference_frame_id, reference_media_id, state, version, created_at, updated_at]
+      required: [zone_id, agent_id, camera_id, name, polygon, reference_frame_id, reference_media_id, state, version, revision, enabled, rules, created_at, updated_at]
       properties:
         zone_id: { type: string, format: uuid }
         agent_id: { type: string, format: uuid }
@@ -612,7 +732,18 @@ components:
         state:
           type: string
           enum: [draft, binding, bound]
-        version: { type: integer, minimum: 1 }
+        version:
+          type: integer
+          minimum: 1
+          description: Версия разметки; меняется только при перерисовке. На неё ссылается сессия привязки.
+        revision:
+          type: integer
+          minimum: 1
+          description: Номер правки; меняется при любом изменении зоны. Передаётся в PATCH.
+        enabled: { type: boolean }
+        rules:
+          type: array
+          items: { $ref: '#/components/schemas/ZoneRule' }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     ZoneList:

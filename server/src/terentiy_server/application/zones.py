@@ -1,24 +1,95 @@
 """Use-cases критических зон и обработка результата ML-кадра."""
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from terentiy_server.application.common import ServiceError, as_utc, parse_uuid, utc_iso, utc_now
-from terentiy_server.application.repositories import BindingRecord, BindingSessionRecord, FrameRecord, ZoneRecord, ZoneRepository
+from terentiy_server.application.repositories import BindingRecord, BindingSessionRecord, FrameRecord, ZoneRecord, ZoneRepository, ZoneRuleRecord
 from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
 from terentiy_server.config.settings import HttpConfig, ZoneBindingConfig
 from terentiy_server.domain.zones import InvalidZone, contains, parse_polygon, support_points
 
 ACTIVE = ("waiting_for_frame", "waiting_for_person", "collecting")
 
+MAX_RULES_PER_ZONE = 5
+RULE_TRIGGERS = ("enter", "exit")
+# Новая зона без rules получает одно правило: тревога при входе, круглосуточно.
+DEFAULT_RULES: list[dict[str, Any]] = [{"trigger": "enter"}]
+_HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
 
 def _fields(body: dict[str, Any], required: set[str]) -> None:
     unknown, missing = set(body) - required, required - set(body)
     if unknown or missing:
         raise ServiceError(422, "invalid_request", "invalid request fields")
+
+
+def _optional_fields(body: dict[str, Any], required: set[str], optional: set[str]) -> None:
+    unknown, missing = set(body) - required - optional, required - set(body)
+    if unknown or missing:
+        raise ServiceError(422, "invalid_request", "invalid request fields")
+
+
+def _name(value: object) -> str:
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 40:
+        raise ServiceError(422, "invalid_zone", "name must contain from 1 to 40 characters")
+    return value.strip()
+
+
+def _enabled(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ServiceError(422, "invalid_zone", "enabled must be boolean")
+    return value
+
+
+def _schedule(value: object) -> tuple[str, str, str]:
+    if not isinstance(value, dict) or set(value) != {"from", "to", "time_zone"}:
+        raise ServiceError(422, "invalid_zone", "schedule must contain from, to and time_zone")
+    start, end, time_zone = value["from"], value["to"], value["time_zone"]
+    if not isinstance(start, str) or not isinstance(end, str) or not _HHMM.match(start) or not _HHMM.match(end):
+        raise ServiceError(422, "invalid_zone", "schedule time must be HH:MM")
+    if start == end:
+        raise ServiceError(422, "invalid_zone", "schedule from and to must differ")
+    try:
+        if not isinstance(time_zone, str) or not time_zone:
+            raise ZoneInfoNotFoundError(time_zone)
+        ZoneInfo(time_zone)
+    except (ZoneInfoNotFoundError, ValueError) as error:
+        raise ServiceError(422, "invalid_zone", "schedule time_zone must be an IANA time zone") from error
+    return start, end, time_zone
+
+
+def _rules(value: object, zone_id: str, existing: list[ZoneRuleRecord]) -> list[ZoneRuleRecord]:
+    """Разобрать список правил целиком. ``rule_id`` прежнего правила сохраняет его идентичность."""
+    if not isinstance(value, list) or len(value) > MAX_RULES_PER_ZONE:
+        raise ServiceError(422, "invalid_zone", f"rules must be a list of at most {MAX_RULES_PER_ZONE} items")
+    known = {rule.id for rule in existing}
+    result: list[ZoneRuleRecord] = []
+    for position, item in enumerate(value):
+        if not isinstance(item, dict) or "trigger" not in item or set(item) - {"rule_id", "trigger", "schedule"}:
+            raise ServiceError(422, "invalid_zone", "rule must contain trigger and may contain rule_id and schedule")
+        if item["trigger"] not in RULE_TRIGGERS:
+            raise ServiceError(422, "invalid_zone", "rule trigger must be enter or exit")
+        rule_id = item.get("rule_id")
+        if rule_id is not None and (rule_id not in known or any(rule.id == rule_id for rule in result)):
+            raise ServiceError(422, "invalid_zone", "rule_id must reference an existing rule of this zone once")
+        start = end = time_zone = None
+        if "schedule" in item and item["schedule"] is not None:
+            start, end, time_zone = _schedule(item["schedule"])
+        result.append(ZoneRuleRecord(rule_id or str(uuid4()), zone_id, position, item["trigger"], start, end, time_zone))
+    return result
+
+
+def _rule_json(rule: ZoneRuleRecord) -> dict[str, Any]:
+    result: dict[str, Any] = {"rule_id": rule.id, "trigger": rule.trigger}
+    if rule.active_from is not None:
+        result["schedule"] = {"from": rule.active_from, "to": rule.active_to, "time_zone": rule.time_zone}
+    return result
 
 
 def _failure(item: BindingSessionRecord) -> tuple[str, str]:
@@ -125,8 +196,8 @@ class SqlAlchemyZoneService:
         return frame
 
     @staticmethod
-    def _zone_json(zone: ZoneRecord) -> dict[str, Any]:
-        return {"zone_id": zone.id, "agent_id": zone.agent_id, "camera_id": zone.camera_id, "name": zone.name, "polygon": zone.polygon, "reference_frame_id": zone.reference_frame_id, "reference_media_id": zone.reference_media_id, "state": zone.state, "version": zone.version, "created_at": utc_iso(zone.created_at), "updated_at": utc_iso(zone.updated_at)}
+    def _zone_json(zones: ZoneRepository, zone: ZoneRecord) -> dict[str, Any]:
+        return {"zone_id": zone.id, "agent_id": zone.agent_id, "camera_id": zone.camera_id, "name": zone.name, "polygon": zone.polygon, "reference_frame_id": zone.reference_frame_id, "reference_media_id": zone.reference_media_id, "state": zone.state, "version": zone.version, "revision": zone.revision, "enabled": zone.enabled, "rules": [_rule_json(rule) for rule in zones.zone_rules(zone.id)], "created_at": utc_iso(zone.created_at), "updated_at": utc_iso(zone.updated_at)}
 
     @staticmethod
     def _session_json(zones: ZoneRepository, item: BindingSessionRecord) -> dict[str, Any]:
@@ -137,33 +208,38 @@ class SqlAlchemyZoneService:
         with self.uows() as uow:
             self._camera(uow, mobile_id, agent_id, camera_id)
             now = utc_now()
-            return {"items": [self._zone_json(_refresh_binding_state(uow.zones, zone, now)) for zone in uow.zones.camera_zones(agent_id, camera_id)]}
+            return {"items": [self._zone_json(uow.zones, _refresh_binding_state(uow.zones, zone, now)) for zone in uow.zones.camera_zones(agent_id, camera_id)]}
 
     def get_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str) -> dict[str, Any]:
         with self.uows() as uow:
-            return self._zone_json(self._zone(uow, mobile_id, agent_id, camera_id, zone_id))
+            return self._zone_json(uow.zones, self._zone(uow, mobile_id, agent_id, camera_id, zone_id))
 
     def create_zone(self, mobile_id: str, agent_id: str, camera_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        _fields(body, {"name", "polygon", "reference_frame_id"})
-        if not isinstance(body["name"], str) or not 1 <= len(body["name"].strip()) <= 40:
-            raise ServiceError(422, "invalid_zone", "name must contain from 1 to 40 characters")
+        _optional_fields(body, {"name", "polygon", "reference_frame_id"}, {"enabled", "rules"})
+        name = _name(body["name"])
+        enabled = _enabled(body.get("enabled", True))
         try:
             polygon = parse_polygon(body["polygon"])
         except InvalidZone as error:
             raise ServiceError(422, "invalid_zone", str(error)) from error
+        zone_id = str(uuid4())
+        rules = _rules(body.get("rules", DEFAULT_RULES), zone_id, [])
         with self.uows() as uow:
             self._camera(uow, mobile_id, agent_id, camera_id)
             if len(uow.zones.camera_zones(agent_id, camera_id)) >= self.config.max_zones_per_camera:
                 raise ServiceError(422, "zone_limit_reached", "Maximum number of zones for this camera was reached")
             frame, now = self._frame(uow, agent_id, camera_id, body["reference_frame_id"]), utc_now()
-            zone = ZoneRecord(str(uuid4()), agent_id, camera_id, body["name"].strip(), polygon, frame.id, frame.media_id, "draft", 1, now, now)
+            zone = ZoneRecord(zone_id, agent_id, camera_id, name, polygon, frame.id, frame.media_id, "draft", 1, now, now, enabled, 1)
             uow.zones.save_zone(zone)
-            return self._zone_json(zone)
+            uow.zones.replace_zone_rules(zone.id, rules)
+            return self._zone_json(uow.zones, zone)
 
     def update_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Полная перерисовка (PUT). Частичная правка, переключатель и правила — :meth:`patch_zone`."""
         _fields(body, {"name", "polygon", "reference_frame_id", "version"})
-        if not isinstance(body["name"], str) or not 1 <= len(body["name"].strip()) <= 40 or not isinstance(body["version"], int):
+        if not isinstance(body["version"], int):
             raise ServiceError(422, "invalid_zone", "invalid name or version")
+        name = _name(body["name"])
         try:
             polygon = parse_polygon(body["polygon"])
         except InvalidZone as error:
@@ -176,9 +252,57 @@ class SqlAlchemyZoneService:
                 raise ServiceError(409, "zone_binding_in_progress", "Cancel or finish the active binding session first")
             frame = self._frame(uow, agent_id, camera_id, body["reference_frame_id"])
             uow.zones.delete_zone_binding(zone.id)
-            zone = replace(zone, name=body["name"].strip(), polygon=polygon, reference_frame_id=frame.id, reference_media_id=frame.media_id, version=zone.version + 1, state="draft", updated_at=utc_now())
+            zone = replace(zone, name=name, polygon=polygon, reference_frame_id=frame.id, reference_media_id=frame.media_id, version=zone.version + 1, revision=zone.revision + 1, state="draft", updated_at=utc_now())
             uow.zones.save_zone(zone)
-            return self._zone_json(zone)
+            return self._zone_json(uow.zones, zone)
+
+    def patch_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Частичная правка зоны с проверкой ``revision``.
+
+        Меняется только то, что передано. ``polygon`` и ``reference_frame_id``
+        передаются вместе: это перерисовка, она требует текущего кадра камеры,
+        поднимает ``version`` и сбрасывает привязку. Имя, переключатель и правила
+        привязку не трогают и допустимы во время сессии привязки. ``rules``
+        заменяет список правил целиком.
+        """
+        _optional_fields(body, {"revision"}, {"name", "polygon", "reference_frame_id", "enabled", "rules"})
+        if not isinstance(body["revision"], int) or isinstance(body["revision"], bool):
+            raise ServiceError(422, "invalid_request", "revision must be integer")
+        redraw = "polygon" in body or "reference_frame_id" in body
+        if redraw and not ("polygon" in body and "reference_frame_id" in body):
+            raise ServiceError(422, "invalid_zone", "polygon and reference_frame_id must be sent together")
+        name = _name(body["name"]) if "name" in body else None
+        enabled = _enabled(body["enabled"]) if "enabled" in body else None
+        polygon = None
+        if redraw:
+            try:
+                polygon = parse_polygon(body["polygon"])
+            except InvalidZone as error:
+                raise ServiceError(422, "invalid_zone", str(error)) from error
+        with self.uows() as uow:
+            zone = self._zone(uow, mobile_id, agent_id, camera_id, zone_id)
+            if zone.revision != body["revision"]:
+                raise ServiceError(409, "zone_revision_conflict", "Zone was changed since it was read")
+            if set(body) == {"revision"}:
+                return self._zone_json(uow.zones, zone)
+            now = utc_now()
+            if redraw:
+                if uow.zones.zone_active_binding_sessions(zone.id):
+                    raise ServiceError(409, "zone_binding_in_progress", "Cancel or finish the active binding session first")
+                frame = self._frame(uow, agent_id, camera_id, body["reference_frame_id"])
+                uow.zones.delete_zone_binding(zone.id)
+                zone = replace(zone, polygon=polygon, reference_frame_id=frame.id, reference_media_id=frame.media_id, version=zone.version + 1, state="draft")
+            if "rules" in body:
+                uow.zones.replace_zone_rules(zone.id, _rules(body["rules"], zone.id, uow.zones.zone_rules(zone.id)))
+            zone = replace(
+                zone,
+                name=zone.name if name is None else name,
+                enabled=zone.enabled if enabled is None else enabled,
+                revision=zone.revision + 1,
+                updated_at=now,
+            )
+            uow.zones.save_zone(zone)
+            return self._zone_json(uow.zones, zone)
 
     def delete_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str) -> None:
         with self.uows() as uow:

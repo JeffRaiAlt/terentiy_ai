@@ -4,15 +4,19 @@ from __future__ import annotations
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from terentiy_server.application.repositories import BindingRecord, BindingSessionRecord, ZoneRecord
-from terentiy_server.persistence.entities.zones import Zone, ZoneBinding, ZoneBindingSession
+from terentiy_server.application.repositories import BindingRecord, BindingSessionRecord, ZoneRecord, ZoneRuleRecord
+from terentiy_server.persistence.entities.zones import Zone, ZoneBinding, ZoneBindingSession, ZoneRule
 
 
 ACTIVE = ("waiting_for_frame", "waiting_for_person", "collecting")
 
 
 def _zone(row: Zone) -> ZoneRecord:
-    return ZoneRecord(row.id, row.agent_id, row.camera_id, row.name, row.polygon_json, row.reference_frame_id, row.reference_media_id, row.state, row.version, row.created_at, row.updated_at)
+    return ZoneRecord(row.id, row.agent_id, row.camera_id, row.name, row.polygon_json, row.reference_frame_id, row.reference_media_id, row.state, row.version, row.created_at, row.updated_at, row.enabled, row.revision)
+
+
+def _rule(row: ZoneRule) -> ZoneRuleRecord:
+    return ZoneRuleRecord(row.id, row.zone_id, row.position, row.trigger_kind, row.active_from, row.active_to, row.time_zone)
 
 
 def _session(row: ZoneBindingSession) -> BindingSessionRecord:
@@ -35,10 +39,20 @@ class SqlAlchemyZoneRepository:
         return [_zone(row) for row in self.session.scalars(select(Zone).where(Zone.agent_id == agent_id, Zone.camera_id == camera_id).order_by(Zone.created_at))]
 
     def save_zone(self, record: ZoneRecord) -> None:
-        self.session.merge(Zone(id=record.id, agent_id=record.agent_id, camera_id=record.camera_id, name=record.name, polygon_json=record.polygon, reference_frame_id=record.reference_frame_id, reference_media_id=record.reference_media_id, state=record.state, version=record.version, created_at=record.created_at, updated_at=record.updated_at))
+        self.session.merge(Zone(id=record.id, agent_id=record.agent_id, camera_id=record.camera_id, name=record.name, polygon_json=record.polygon, reference_frame_id=record.reference_frame_id, reference_media_id=record.reference_media_id, state=record.state, version=record.version, created_at=record.created_at, updated_at=record.updated_at, enabled=record.enabled, revision=record.revision))
 
     def delete_zone(self, zone_id: str) -> None:
         self.session.execute(delete(Zone).where(Zone.id == zone_id))
+
+    def zone_rules(self, zone_id: str) -> list[ZoneRuleRecord]:
+        return [_rule(row) for row in self.session.scalars(select(ZoneRule).where(ZoneRule.zone_id == zone_id).order_by(ZoneRule.position))]
+
+    def replace_zone_rules(self, zone_id: str, rules: list[ZoneRuleRecord]) -> None:
+        # Удаление выполняется до вставки: позиции и сохранённые rule_id уникальны.
+        self.session.execute(delete(ZoneRule).where(ZoneRule.zone_id == zone_id))
+        self.session.flush()
+        for rule in rules:
+            self.session.add(ZoneRule(id=rule.id, zone_id=zone_id, position=rule.position, trigger_kind=rule.trigger, active_from=rule.active_from, active_to=rule.active_to, time_zone=rule.time_zone))
 
     def binding_session(self, session_id: str) -> BindingSessionRecord | None:
         row = self.session.get(ZoneBindingSession, session_id)

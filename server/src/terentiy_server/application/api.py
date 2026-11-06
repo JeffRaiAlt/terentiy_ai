@@ -226,6 +226,10 @@ def create_http_app(
     def update_zone(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
         return zones.update_zone(mobile_id, agent_id, camera_id, zone_id, body)
 
+    @app.patch("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}")
+    def patch_zone(agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any], mobile_id: str = Depends(mobile_principal)) -> dict[str, Any]:
+        return zones.patch_zone(mobile_id, agent_id, camera_id, zone_id, body)
+
     @app.delete("/api/v1/agents/{agent_id}/cameras/{camera_id}/zones/{zone_id}", status_code=204)
     def delete_zone(agent_id: str, camera_id: str, zone_id: str, mobile_id: str = Depends(mobile_principal)) -> Response:
         zones.delete_zone(mobile_id, agent_id, camera_id, zone_id)
