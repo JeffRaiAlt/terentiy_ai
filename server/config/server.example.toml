@@ -138,6 +138,9 @@ after_seconds = 15
 max_zones_per_camera = 10
 required_observations = 6
 session_timeout_seconds = 60
+# Подсказка в приложении. Выберите по частоте кадров и скорости распознавания.
+# Она не меняет критерий привязки (required_observations).
+recommended_stand_seconds = 10
 evaluator_version = "zone-evaluator-v1"
 
 [monitoring]
@@ -145,6 +148,10 @@ evaluator_version = "zone-evaluator-v1"
 detection_loss_timeout_seconds = 20
 # Процент меньшей стороны прямоугольника, охватывающего зону, в пикселях.
 zone_boundary_margin_percent = 3.0
+# Сколько последовательных кадров должны подтвердить, что занятая зона освободилась.
+zone_exit_confirmation_frames = 2
+# Пауза с момента включения зоны, чтобы успеть отойти. 0 отключает паузу.
+zone_start_grace_seconds = 60
 # Максимальный возраст результата/разрыв наблюдений; после него задержка сбрасывается.
 observation_timeout_seconds = 30.0
 

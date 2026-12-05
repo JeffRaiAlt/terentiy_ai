@@ -26,7 +26,10 @@ class ZoneMonitoringProcessor:
         self.config = config
         self.generation = str(uuid4())
         self.observations = ObservationFactory()
-        self.evaluator = ZoneEvaluator(BoundaryPolicy(config.zone_boundary_margin_percent))
+        self.evaluator = ZoneEvaluator(
+            BoundaryPolicy(config.zone_boundary_margin_percent), config.zone_exit_confirmation_frames,
+        )
+        self.zone_start_grace = timedelta(seconds=config.zone_start_grace_seconds)
 
     def process(self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork) -> None:
         uow.monitoring.lock_camera(frame.agent_id)
@@ -75,7 +78,7 @@ class ZoneMonitoringProcessor:
             if zone_id not in active_ids:
                 del zones[zone_id]
         for zone in enabled:
-            if zone.enabled_at is None or observation.captured_at < as_utc(zone.enabled_at):
+            if zone.enabled_at is None or observation.captured_at < as_utc(zone.enabled_at) + self.zone_start_grace:
                 continue
             self._evaluate_zone(zone, frame, observation, zones, uow)
 

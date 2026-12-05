@@ -77,8 +77,9 @@ class BoundaryPolicy:
 
 
 class ZoneEvaluator:
-    def __init__(self, boundary: BoundaryPolicy) -> None:
+    def __init__(self, boundary: BoundaryPolicy, exit_confirmation_frames: int) -> None:
         self.boundary = boundary
+        self.exit_confirmation_frames = exit_confirmation_frames
 
     def evaluate(self, polygon: list[list[float]], rules: list[RuleSpec], state: dict[str, Any], observation: Observation) -> list[str]:
         windows = {rule.id: window for rule in rules if (window := rule.window(observation.captured_at)) is not None}
@@ -89,7 +90,15 @@ class ZoneEvaluator:
         occupied = self.boundary.occupied(polygon, observation, state.get("occupied", False))
         if not windows or occupied is None:
             state.pop("timers", None)
+            state.pop("outside_frames", None)
             return []
+        if not occupied and state.get("occupied", False):
+            outside_frames = state.get("outside_frames", 0) + 1
+            if outside_frames < self.exit_confirmation_frames:
+                state["outside_frames"] = outside_frames
+                state.pop("timers", None)
+                return []
+        state.pop("outside_frames", None)
         self._transition(state, occupied)
         alarm_windows = {rule.id: windows[rule.id] for rule in rules if rule.id in windows and (rule.trigger == "enter") == occupied}
         previous_alarm = state.get("alarm_windows", {})
