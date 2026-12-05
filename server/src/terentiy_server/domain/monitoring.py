@@ -81,7 +81,10 @@ class ZoneEvaluator:
         self.boundary = boundary
         self.exit_confirmation_frames = exit_confirmation_frames
 
-    def evaluate(self, polygon: list[list[float]], rules: list[RuleSpec], state: dict[str, Any], observation: Observation) -> list[str]:
+    def evaluate(
+        self, polygon: list[list[float]], rules: list[RuleSpec], state: dict[str, Any],
+        observation: Observation, *, allow_alert: bool = True,
+    ) -> list[str]:
         windows = {rule.id: window for rule in rules if (window := rule.window(observation.captured_at)) is not None}
         previous_windows = state.get("windows", {})
         if not any(previous_windows.get(key) == window for key, window in windows.items()):
@@ -100,6 +103,11 @@ class ZoneEvaluator:
                 return []
         state.pop("outside_frames", None)
         self._transition(state, occupied)
+        if not allow_alert:
+            # Suppressed occupancy episodes must not fire once the cooldown expires.
+            state["suppressed"] = True
+        if state.get("suppressed", False):
+            return []
         alarm_windows = {rule.id: windows[rule.id] for rule in rules if rule.id in windows and (rule.trigger == "enter") == occupied}
         previous_alarm = state.get("alarm_windows", {})
         if state.get("alarmed") and not any(previous_alarm.get(key) == window for key, window in alarm_windows.items()):
@@ -116,6 +124,7 @@ class ZoneEvaluator:
             state["timers"] = {}
             state["alarmed"] = False
             state.pop("alarm_windows", None)
+            state.pop("suppressed", None)
         if occupied:
             state["was_occupied"] = True
         state["occupied"] = occupied

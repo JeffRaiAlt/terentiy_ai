@@ -219,7 +219,7 @@ class MonitoringConfig:
     zone_boundary_margin_percent: float = 3.0
     observation_timeout_seconds: float = 30.0
     zone_exit_confirmation_frames: int = 2
-    zone_start_grace_seconds: int = 60
+    zone_alert_cooldown_seconds: int = 60
 
     def __post_init__(self) -> None:
         if type(self.detection_loss_timeout_seconds) is not int or self.detection_loss_timeout_seconds <= 0:
@@ -231,8 +231,8 @@ class MonitoringConfig:
 
         if type(self.zone_exit_confirmation_frames) is not int or self.zone_exit_confirmation_frames <= 0:
             raise ValueError("monitoring.zone_exit_confirmation_frames must be a positive integer")
-        if type(self.zone_start_grace_seconds) is not int or self.zone_start_grace_seconds < 0:
-            raise ValueError("monitoring.zone_start_grace_seconds must be a non-negative integer")
+        if type(self.zone_alert_cooldown_seconds) is not int or self.zone_alert_cooldown_seconds < 0:
+            raise ValueError("monitoring.zone_alert_cooldown_seconds must be a non-negative integer")
 
 
 @dataclass(frozen=True)

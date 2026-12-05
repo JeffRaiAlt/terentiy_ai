@@ -66,7 +66,7 @@ class ApiFlowTests(unittest.TestCase):
         self.mobile = SqlAlchemyMobileService(uows, storage, http)
         self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1", recommended_stand_seconds=3)
         self.zones = SqlAlchemyZoneService(uows, self.zone_config, http)
-        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_start_grace_seconds=0)))
+        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0)))
         self.engine = engine
         self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, self.zones, lambda: True, MobileNotificationService(uows)))
 
@@ -219,7 +219,7 @@ class ApiFlowTests(unittest.TestCase):
             self.assertEqual(202, response.status_code, response.text)
 
         other_worker = SqlAlchemyMlQueueService(
-            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_start_grace_seconds=0))
+            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         )
         first = self.jobs.claim_next()
         self.assertIsNotNone(first)

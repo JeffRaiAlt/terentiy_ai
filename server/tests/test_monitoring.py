@@ -143,19 +143,33 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.notifications.acknowledge("second", event["event_id"])
         self.assertEqual([], self.notifications.pending("second")["items"])
 
-    def test_grace_after_enable_and_single_outside_frame_do_not_emit_extra_enter(self) -> None:
+    def test_cooldown_starts_at_first_alert_and_suppresses_reentry_without_deferring_it(self) -> None:
         self.processor = ZoneMonitoringProcessor(MonitoringConfig())
         self.enable()
-        self.observe(0)
-        self.observe(59)
-        self.assertEqual([], self.events())
-
-        self.observe(60)
+        self.observe(5)
         first = self.events()[0]["event_id"]
-        self.observe(61, {"people": []})
-        self.observe(62)
+        self.observe(6, {"people": []})
+        self.observe(7)
         self.assertEqual([first], [event["event_id"] for event in self.events()])
 
+        self.observe(8, {"people": []})
+        self.observe(9, {"people": []})
+        # At 60s from enable, the last alert is only 55s old.
+        self.observe(60)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.observe(65)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+        self.observe(66, {"people": []})
+        self.observe(67, {"people": []})
+        self.observe(68)
+        self.assertEqual(2, len(self.events()))
+
+    def test_cooldown_ends_exactly_60_seconds_after_alert(self) -> None:
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.enable()
+        self.observe(5)
         self.observe(63, {"people": []})
         self.observe(64, {"people": []})
         self.observe(65)
@@ -183,12 +197,12 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.enable([{"trigger": "enter", "hold_seconds": 10}])
         self.observe(0)
         self.observe(9)
-        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_start_grace_seconds=0))
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         self.observe(10)
         self.assertEqual([], self.events())
         self.observe(20)
         first = self.events()[0]["event_id"]
-        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_start_grace_seconds=0))
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         self.observe(21)
         self.assertEqual(first, self.events()[0]["event_id"])
 
@@ -462,10 +476,11 @@ class MonitoringConfigTests(unittest.TestCase):
         self.assertEqual(20, MonitoringConfig().detection_loss_timeout_seconds)
         self.assertEqual(3, MonitoringConfig().zone_boundary_margin_percent)
         self.assertEqual(2, MonitoringConfig().zone_exit_confirmation_frames)
-        self.assertEqual(60, MonitoringConfig().zone_start_grace_seconds)
+        self.assertEqual(60, MonitoringConfig().zone_alert_cooldown_seconds)
         for kwargs in (
             {"detection_loss_timeout_seconds": 0}, {"detection_loss_timeout_seconds": True},
             {"zone_boundary_margin_percent": float("nan")}, {"zone_boundary_margin_percent": 101},
+            {"zone_alert_cooldown_seconds": -1}, {"zone_exit_confirmation_frames": 0},
             {"observation_timeout_seconds": float("inf")}, {"observation_timeout_seconds": True},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

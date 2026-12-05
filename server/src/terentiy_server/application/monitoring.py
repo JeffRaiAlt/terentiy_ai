@@ -29,7 +29,7 @@ class ZoneMonitoringProcessor:
         self.evaluator = ZoneEvaluator(
             BoundaryPolicy(config.zone_boundary_margin_percent), config.zone_exit_confirmation_frames,
         )
-        self.zone_start_grace = timedelta(seconds=config.zone_start_grace_seconds)
+        self.zone_alert_cooldown = timedelta(seconds=config.zone_alert_cooldown_seconds)
 
     def process(self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork) -> None:
         uow.monitoring.lock_camera(frame.agent_id)
@@ -58,7 +58,8 @@ class ZoneMonitoringProcessor:
 
     def _restart_if_needed(self, state: dict[str, Any], now: datetime) -> None:
         if state.get("generation") != self.generation:
-            state.update(generation=self.generation, zones={})
+            reset_delays(state)
+            state["generation"] = self.generation
             state.setdefault("loss_since", utc_iso(now))
 
     @staticmethod
@@ -72,17 +73,30 @@ class ZoneMonitoringProcessor:
 
     def _zones(self, frame: FrameRecord, observation: Observation, state: dict[str, Any], uow: ServerUnitOfWork) -> None:
         zones = state.setdefault("zones", {})
-        enabled = [zone for zone in uow.zones.camera_zones(frame.agent_id, frame.camera_id) if zone.enabled and zone.state == "bound"]
+        camera_zones = uow.zones.camera_zones(frame.agent_id, frame.camera_id)
+        enabled = [zone for zone in camera_zones if zone.enabled and zone.state == "bound"]
         active_ids = {zone.id for zone in enabled}
         for zone_id in list(zones):
             if zone_id not in active_ids:
                 del zones[zone_id]
-        for zone in enabled:
-            if zone.enabled_at is None or observation.captured_at < as_utc(zone.enabled_at) + self.zone_start_grace:
-                continue
-            self._evaluate_zone(zone, frame, observation, zones, uow)
 
-    def _evaluate_zone(self, zone: ZoneRecord, frame: FrameRecord, observation: Observation, states: dict[str, Any], uow: ServerUnitOfWork) -> None:
+        last_alerts = state.setdefault("zone_last_alerts", {})
+        existing_ids = {zone.id for zone in camera_zones}
+        for zone_id in last_alerts.keys() - existing_ids:
+            del last_alerts[zone_id]
+
+        for zone in enabled:
+            if zone.enabled_at is None or observation.captured_at < as_utc(zone.enabled_at):
+                continue
+            last_alert = last_alerts.get(zone.id)
+            allow_alert = last_alert is None or observation.captured_at - utc_datetime(last_alert) >= self.zone_alert_cooldown
+            if self._evaluate_zone(zone, frame, observation, zones, uow, allow_alert=allow_alert):
+                last_alerts[zone.id] = utc_iso(observation.captured_at)
+
+    def _evaluate_zone(
+        self, zone: ZoneRecord, frame: FrameRecord, observation: Observation,
+        states: dict[str, Any], uow: ServerUnitOfWork, *, allow_alert: bool,
+    ) -> bool:
         rules = uow.zones.zone_rules(zone.id)
         signature = [zone.version, utc_iso(zone.enabled_at), [rule.__dict__ for rule in rules]]
         current = states.setdefault(zone.id, {})
@@ -90,13 +104,14 @@ class ZoneMonitoringProcessor:
             current.clear()
             current.update(signature=signature, episode={})
         specs = [self._rule(rule) for rule in rules]
-        matched = self.evaluator.evaluate(zone.polygon, specs, current["episode"], observation)
+        matched = self.evaluator.evaluate(zone.polygon, specs, current["episode"], observation, allow_alert=allow_alert)
         if not matched:
-            return
+            return False
         trigger = next(rule.trigger for rule in rules if rule.id in matched)
         agent = uow.agents.agent(frame.agent_id)
         payload = {"zone_id": zone.id, "zone_name": zone.name, "trigger": trigger, "rule_ids": matched, "frame_id": frame.id, "frame_media_id": frame.media_id}
         uow.monitoring.save_event(MonitoringEventRecord(str(uuid4()), agent.household_id, frame.agent_id, frame.camera_id, "zone", observation.captured_at, payload))
+        return True
 
     @staticmethod
     def _rule(rule: ZoneRuleRecord) -> RuleSpec:
