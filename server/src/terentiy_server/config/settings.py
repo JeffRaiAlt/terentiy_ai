@@ -210,7 +210,7 @@ class ZoneBindingConfig:
     required_observations: int
     session_timeout_seconds: float
     evaluator_version: str
-    recommended_stand_seconds: int
+    recommended_stand_seconds: int = 10
 
 
 @dataclass(frozen=True)
@@ -306,7 +306,7 @@ class ServerSettings:
         if not isinstance(zones, dict):
             raise ValueError("[zones] must be a table in server configuration")
 
-        stand_seconds = zones.get("recommended_stand_seconds")
+        stand_seconds = zones.get("recommended_stand_seconds", ZoneBindingConfig.recommended_stand_seconds)
         if type(stand_seconds) is not int or stand_seconds <= 0:
             raise ValueError("zones.recommended_stand_seconds must be a positive integer")
 

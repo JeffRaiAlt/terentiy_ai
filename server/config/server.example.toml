@@ -139,7 +139,7 @@ max_zones_per_camera = 10
 required_observations = 6
 session_timeout_seconds = 60
 # Подсказка в приложении. Выберите по частоте кадров и скорости распознавания.
-# Она не меняет критерий привязки (required_observations).
+# Если параметр отсутствует, сервер использует 10 секунд. Критерий привязки задаёт required_observations.
 recommended_stand_seconds = 10
 evaluator_version = "zone-evaluator-v1"
 
