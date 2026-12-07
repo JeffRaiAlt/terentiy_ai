@@ -70,9 +70,9 @@ class SqlAlchemyMlQueueService:
                 if not uow.jobs.worker_has_lease(frame.agent_id, self.worker_id, utc_now()):
                     LOGGER.warning("Skipping zone processing after lease expiry | frame_id=%s", frame.id)
                     return
-                self.zone_frames.process(replace(frame, analysis=analysis), analysis, uow.zones)
+                projections = self.monitoring.process(frame, analysis, uow)
+                self.zone_frames.process(frame, analysis, uow.zones, projections)
                 LOGGER.info("Binding processing completed | frame_id=%s", frame.id)
-                self.monitoring.process(frame, analysis, uow)
             LOGGER.info("Zone processing committed | frame_id=%s", frame.id)
         except Exception:
             LOGGER.exception("Zone processing failed; ML result and fall are saved | frame_id=%s", frame.id)

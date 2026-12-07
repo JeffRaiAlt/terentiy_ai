@@ -6,6 +6,7 @@ import logging
 
 from terentiy_server.application.common import as_utc, utc_iso, utc_now
 from terentiy_server.application.common import RetryableDatabaseError
+from terentiy_server.application.zone_view import ZoneViewTracker, warn_about_unavailable_views
 from terentiy_server.application.zones import expire_camera_bindings
 from terentiy_server.application.monitoring_records import MonitoringEventRecord
 from terentiy_server.application.monitoring_interruptions import reset_delays
@@ -22,8 +23,9 @@ def camera_unavailable(uow: ServerUnitOfWork, agent_id: str) -> bool:
 
 
 class ZoneMonitoringProcessor:
-    def __init__(self, config: MonitoringConfig) -> None:
+    def __init__(self, config: MonitoringConfig, view_tracker: ZoneViewTracker | None = None) -> None:
         self.config = config
+        self.view_tracker = view_tracker
         self.generation = str(uuid4())
         self.observations = ObservationFactory()
         self.evaluator = ZoneEvaluator(
@@ -31,14 +33,17 @@ class ZoneMonitoringProcessor:
         )
         self.zone_alert_cooldown = timedelta(seconds=config.zone_alert_cooldown_seconds)
 
-    def process(self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork) -> None:
+    def process(
+        self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork,
+    ) -> dict[str, list[list[float]]] | None:
+        projections = {} if self.view_tracker is not None else None
         uow.monitoring.lock_camera(frame.agent_id)
         state = uow.monitoring.camera_state(frame.agent_id)
         captured, now = as_utc(frame.captured_at), utc_now()
         if captured > now + timedelta(seconds=self.config.observation_timeout_seconds):
-            return
+            return projections
         if state.get("last_captured_at") and captured <= utc_datetime(state["last_captured_at"]):
-            return
+            return projections
         capture_gap = state.get("last_captured_at") and (captured - utc_datetime(state["last_captured_at"])).total_seconds() > self.config.observation_timeout_seconds
         self._restart_if_needed(state, now)
         state["last_captured_at"] = utc_iso(captured)
@@ -53,8 +58,16 @@ class ZoneMonitoringProcessor:
         else:
             observation = self.observations.from_frame(frame, analysis)
             self._record_observation(state, observation, now)
-            self._zones(frame, observation, state, uow)
+            camera_zones = uow.zones.camera_zones(frame.agent_id, frame.camera_id)
+            if self.view_tracker is not None:
+                if gap or capture_gap:
+                    for record in state.get("zone_view", {}).get("zones", {}).values():
+                        record.pop("recovery_frames", None)
+                        record.pop("outside_frames", None)
+                projections = self.view_tracker.project(frame, analysis, camera_zones, state, uow, now)
+            self._zones(frame, observation, state, uow, camera_zones, projections)
         uow.monitoring.save_camera_state(frame.agent_id, state)
+        return projections
 
     def _restart_if_needed(self, state: dict[str, Any], now: datetime) -> None:
         if state.get("generation") != self.generation:
@@ -71,9 +84,11 @@ class ZoneMonitoringProcessor:
         else:
             state.setdefault("loss_since", utc_iso(now))
 
-    def _zones(self, frame: FrameRecord, observation: Observation, state: dict[str, Any], uow: ServerUnitOfWork) -> None:
+    def _zones(
+        self, frame: FrameRecord, observation: Observation, state: dict[str, Any], uow: ServerUnitOfWork,
+        camera_zones: list[ZoneRecord], projections: dict[str, list[list[float]]] | None,
+    ) -> None:
         zones = state.setdefault("zones", {})
-        camera_zones = uow.zones.camera_zones(frame.agent_id, frame.camera_id)
         enabled = [zone for zone in camera_zones if zone.enabled and zone.state == "bound"]
         active_ids = {zone.id for zone in enabled}
         for zone_id in list(zones):
@@ -88,14 +103,20 @@ class ZoneMonitoringProcessor:
         for zone in enabled:
             if zone.enabled_at is None or observation.captured_at < as_utc(zone.enabled_at):
                 continue
+            polygon = zone.polygon if projections is None else projections.get(zone.id)
+            if polygon is None:
+                episode = zones.get(zone.id, {}).get("episode", {})
+                episode.pop("timers", None)
+                episode.pop("outside_frames", None)
+                continue
             last_alert = last_alerts.get(zone.id)
             allow_alert = last_alert is None or observation.captured_at - utc_datetime(last_alert) >= self.zone_alert_cooldown
-            if self._evaluate_zone(zone, frame, observation, zones, uow, allow_alert=allow_alert):
+            if self._evaluate_zone(zone, frame, observation, zones, uow, polygon, allow_alert=allow_alert):
                 last_alerts[zone.id] = utc_iso(observation.captured_at)
 
     def _evaluate_zone(
         self, zone: ZoneRecord, frame: FrameRecord, observation: Observation,
-        states: dict[str, Any], uow: ServerUnitOfWork, *, allow_alert: bool,
+        states: dict[str, Any], uow: ServerUnitOfWork, polygon: list[list[float]], *, allow_alert: bool,
     ) -> bool:
         rules = uow.zones.zone_rules(zone.id)
         signature = [zone.version, utc_iso(zone.enabled_at), [rule.__dict__ for rule in rules]]
@@ -104,7 +125,7 @@ class ZoneMonitoringProcessor:
             current.clear()
             current.update(signature=signature, episode={})
         specs = [self._rule(rule) for rule in rules]
-        matched = self.evaluator.evaluate(zone.polygon, specs, current["episode"], observation, allow_alert=allow_alert)
+        matched = self.evaluator.evaluate(polygon, specs, current["episode"], observation, allow_alert=allow_alert)
         if not matched:
             return False
         trigger = next(rule.trigger for rule in rules if rule.id in matched)
@@ -137,6 +158,10 @@ class DetectionLossWatchdog:
             return
         expire_camera_bindings(uow.zones, camera.id, camera.camera_id, now)
         state = uow.monitoring.camera_state(camera.id)
+        view = state.get("zone_view", {})
+        if any(record.get("unavailable_since") for record in view.get("zones", {}).values()):
+            zones = uow.zones.camera_zones(camera.id, camera.camera_id)
+            warn_about_unavailable_views(view, zones, uow, now, self.config)
         state.setdefault("loss_since", utc_iso(now))
         last_result = state.get("last_result_at")
         unavailable = camera_unavailable(uow, camera.id)

@@ -382,6 +382,10 @@ paths:
       parameters:
         - $ref: '#/components/parameters/AgentId'
         - $ref: '#/components/parameters/CameraId'
+        - name: latest
+          in: query
+          schema: { type: boolean, default: false }
+          description: При true возвращает последний полученный кадр для разметки, даже если его ещё не обработали.
       responses:
         '200':
           description: Метаданные последнего кадра.
@@ -789,13 +793,15 @@ components:
             oneOf:
               - $ref: '#/components/schemas/ZoneEvent'
               - $ref: '#/components/schemas/DetectionLostEvent'
+              - $ref: '#/components/schemas/CameraShiftedEvent'
+              - $ref: '#/components/schemas/CameraViewUnavailableEvent'
               - $ref: '#/components/schemas/FallNotificationEvent'
     MobileEventBase:
       type: object
       required: [event_id, type, agent_id, camera_id, triggered_at]
       properties:
         event_id: { type: string, format: uuid }
-        type: { type: string, enum: [zone, detection_lost, fall] }
+        type: { type: string, enum: [zone, detection_lost, camera_shifted, camera_view_unavailable, fall] }
         agent_id: { type: string, format: uuid }
         camera_id: { type: string }
         triggered_at: { type: string, format: date-time }
@@ -831,6 +837,32 @@ components:
         времени. Новый эпизод возможен после восстановления детекции человека.
         До первого кадра отсчёт начинается при первом проходе контроля камеры.
         TODO(detection-loss) — пересмотреть модель отсутствия детекции.
+    CameraShiftedEvent:
+      allOf:
+        - $ref: '#/components/schemas/MobileEventBase'
+        - type: object
+          required: [zone_ids]
+          properties:
+            type: { const: camera_shifted }
+            zone_ids:
+              type: array
+              minItems: 1
+              items: { type: string, format: uuid }
+            zone_name: { type: string }
+      description: Для перечисленных зон наблюдение приостановлено до новой разметки.
+    CameraViewUnavailableEvent:
+      allOf:
+        - $ref: '#/components/schemas/MobileEventBase'
+        - type: object
+          required: [zone_ids]
+          properties:
+            type: { const: camera_view_unavailable }
+            zone_ids:
+              type: array
+              minItems: 1
+              items: { type: string, format: uuid }
+            zone_name: { type: string }
+      description: Для перечисленных зон долго не удаётся подтвердить совмещение с кадром.
     FallNotificationEvent:
       allOf:
         - $ref: '#/components/schemas/MobileEventBase'
@@ -945,13 +977,38 @@ components:
         captured_at: { type: string, format: date-time }
         width: { type: integer, minimum: 1 }
         height: { type: integer, minimum: 1 }
+        zone_projections:
+          type: object
+          description: Контуры по ID зон в координатах именно этого кадра. Зоны без надёжной проекции отсутствуют.
+          additionalProperties:
+            type: object
+            required: [version, polygon]
+            properties:
+              version: { type: integer, minimum: 1 }
+              polygon: { $ref: '#/components/schemas/ZonePolygon' }
+        zone_view_statuses:
+          type: object
+          description: Состояние привязки по ID зоны и версии разметки.
+          additionalProperties:
+            type: object
+            required: [version, status]
+            properties:
+              version: { type: integer, minimum: 1 }
+              status: { $ref: '#/components/schemas/ZoneViewStatus' }
+
+    ZoneViewStatus:
+      type: string
+      enum: [ready, waiting, unavailable, redraw]
+      description: |
+        ready — привязка рабочая; waiting — временная пауза; unavailable — длительная
+        пауза с предупреждением; redraw — контур вышел из кадра, нужна новая разметка.
 
     ZonePolygon:
       type: array
       description: |
         Вершины в нормализованных координатах изображения по часовой стрелке
-        или против неё. Сервер отклоняет самопересечения и полигон площадью
-        менее 0,5% опорного кадра.
+        или против неё. При ручной разметке площадь должна быть не менее 0,5%
+        опорного кадра.
       minItems: 3
       maxItems: 12
       items:
@@ -1085,7 +1142,7 @@ components:
         version: { type: integer, minimum: 1 }
     Zone:
       type: object
-      required: [zone_id, agent_id, camera_id, name, polygon, reference_frame_id, reference_media_id, state, version, revision, enabled, enabled_at, rules, created_at, updated_at]
+      required: [zone_id, agent_id, camera_id, name, polygon, reference_frame_id, reference_media_id, state, version, revision, enabled, enabled_at, rules, view_status, created_at, updated_at]
       properties:
         zone_id: { type: string, format: uuid }
         agent_id: { type: string, format: uuid }
@@ -1106,6 +1163,7 @@ components:
           minimum: 1
           description: Номер правки; меняется при любом изменении зоны. Передаётся в PATCH.
         enabled: { type: boolean }
+        view_status: { $ref: '#/components/schemas/ZoneViewStatus' }
         enabled_at:
           type: [string, 'null']
           format: date-time
@@ -1189,6 +1247,7 @@ components:
         frame_id: { type: string, format: uuid }
         media_id: { type: string, format: uuid }
         point: { $ref: '#/components/schemas/NormalizedPoint' }
+        polygon: { $ref: '#/components/schemas/ZonePolygon' }
         quality:
           type: string
           enum: [full, degraded]
@@ -1223,7 +1282,7 @@ components:
       properties:
         code:
           type: string
-          enum: [camera_unavailable, no_person_detected, no_reliable_support_point, insufficient_inside_observations, zone_version_changed]
+          enum: [camera_unavailable, no_person_detected, no_reliable_support_point, insufficient_inside_observations, zone_version_changed, camera_view_changed]
         message: { type: string }
     Error:
       type: object

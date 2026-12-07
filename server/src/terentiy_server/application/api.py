@@ -226,9 +226,10 @@ def create_http_app(
     def current_frame(
         agent_id: str,
         camera_id: str,
+        latest: bool = False,
         mobile_id: str = Depends(mobile_principal),
     ) -> dict[str, Any]:
-        return mobile.current_frame(mobile_id, agent_id, camera_id)
+        return mobile.current_frame(mobile_id, agent_id, camera_id, latest=latest)
 
     @app.get("/api/v1/mobile/events")
     def pending_events(limit: int = 100, mobile_id: str = Depends(mobile_principal)) -> JSONResponse:

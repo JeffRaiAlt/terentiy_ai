@@ -220,6 +220,9 @@ class MonitoringConfig:
     observation_timeout_seconds: float = 30.0
     zone_exit_confirmation_frames: int = 2
     zone_alert_cooldown_seconds: int = 60
+    zone_view_search_radius_percent: float = 15.0
+    zone_view_confirmation_frames: int = 3
+    zone_view_unavailable_timeout_seconds: float = 20.0
 
     def __post_init__(self) -> None:
         if type(self.detection_loss_timeout_seconds) is not int or self.detection_loss_timeout_seconds <= 0:
@@ -233,6 +236,14 @@ class MonitoringConfig:
             raise ValueError("monitoring.zone_exit_confirmation_frames must be a positive integer")
         if type(self.zone_alert_cooldown_seconds) is not int or self.zone_alert_cooldown_seconds < 0:
             raise ValueError("monitoring.zone_alert_cooldown_seconds must be a non-negative integer")
+        if type(self.zone_view_search_radius_percent) not in (int, float) or not 0 < self.zone_view_search_radius_percent <= 25:
+            raise ValueError("monitoring.zone_view_search_radius_percent must be greater than 0 and at most 25")
+        if type(self.zone_view_confirmation_frames) is not int or self.zone_view_confirmation_frames < 2:
+            raise ValueError("monitoring.zone_view_confirmation_frames must be at least 2")
+        timeout = self.zone_view_unavailable_timeout_seconds
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("monitoring.zone_view_unavailable_timeout_seconds must be positive and finite")
+
 
 
 @dataclass(frozen=True)
