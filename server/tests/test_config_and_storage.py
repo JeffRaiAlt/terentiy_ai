@@ -125,6 +125,26 @@ class ServerSettingsTests(unittest.TestCase):
         self.assertFalse(hasattr(settings, "agent"))
         self.assertFalse(settings.diagnostics.debug_images_enabled)
 
+    def test_zone_stand_seconds_defaults_and_accepts_positive_override(self) -> None:
+        source = (Path(__file__).resolve().parents[1] / "config" / "server.example.toml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "server.toml"
+            with patch.dict(os.environ, {
+                "TERENTIY_DATABASE_URL": "postgresql+psycopg://user:pass@db:5432/terentiy",
+                "TERENTIY_TOKEN_PEPPER": "test-pepper",
+            }, clear=True):
+                for replacement in ("recommended_stand_seconds = 0", "recommended_stand_seconds = 2.5"):
+                    with self.subTest(replacement=replacement):
+                        path.write_text(source.replace("recommended_stand_seconds = 10", replacement), encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, "zones.recommended_stand_seconds"):
+                            ServerSettings.from_file(path)
+                path.write_text(source.replace("recommended_stand_seconds = 10", ""), encoding="utf-8")
+                self.assertEqual(10, ServerSettings.from_file(path).zones.recommended_stand_seconds)
+                path.write_text(source.split("[zones]", 1)[0], encoding="utf-8")
+                self.assertEqual(10, ServerSettings.from_file(path).zones.recommended_stand_seconds)
+                path.write_text(source.replace("recommended_stand_seconds = 10", "recommended_stand_seconds = 3"), encoding="utf-8")
+                self.assertEqual(3, ServerSettings.from_file(path).zones.recommended_stand_seconds)
+
     def test_worker_rejects_missing_required_model_weights(self) -> None:
         project = Path(__file__).resolve().parents[1]
         with patch.dict(

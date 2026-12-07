@@ -65,3 +65,6 @@ mediapipe_min_tracking_confidence = 0.5
 onnx_detector_weights = "../../../../server/models/yolo26m.onnx"
 onnx_person_detector = "yolo"
 top_down_crop_margin_ratio = 0.20
+
+[zones]
+recommended_stand_seconds = 10

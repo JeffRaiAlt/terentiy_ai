@@ -64,9 +64,9 @@ class ApiFlowTests(unittest.TestCase):
         )
         self.agents = SqlAlchemyAgentService(uows, storage, http)
         self.mobile = SqlAlchemyMobileService(uows, storage, http)
-        self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1")
+        self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1", recommended_stand_seconds=3)
         self.zones = SqlAlchemyZoneService(uows, self.zone_config, http)
-        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig()))
+        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0)))
         self.engine = engine
         self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, self.zones, lambda: True, MobileNotificationService(uows)))
 
@@ -219,7 +219,7 @@ class ApiFlowTests(unittest.TestCase):
             self.assertEqual(202, response.status_code, response.text)
 
         other_worker = SqlAlchemyMlQueueService(
-            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig())
+            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         )
         first = self.jobs.claim_next()
         self.assertIsNotNone(first)
@@ -528,6 +528,7 @@ class ApiFlowTests(unittest.TestCase):
         started = self.client.post(f"{self.binding_zone_url}/binding-sessions", headers=self.binding_headers, json={"zone_version": 1})
         self.assertEqual(201, started.status_code, started.text)
         self.binding_session = started.json()
+        self.assertEqual(3, self.binding_session["recommended_stand_seconds"])
         self.binding_started_at = datetime.fromisoformat(self.binding_session["started_at"].replace("Z", "+00:00"))
 
     def _analyze_binding_frame(self, analysis: dict[str, object]) -> str:

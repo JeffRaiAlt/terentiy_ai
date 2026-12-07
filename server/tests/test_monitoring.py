@@ -27,7 +27,7 @@ POSE = {"people": [{"bbox_xyxy": [35, 20, 65, 85]}], "poses": [{"bbox_xyxy": [35
 class ZoneEvaluatorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2026, 11, 6, 12, tzinfo=timezone.utc)
-        self.evaluator = ZoneEvaluator(BoundaryPolicy(3))
+        self.evaluator = ZoneEvaluator(BoundaryPolicy(3), exit_confirmation_frames=2)
         self.state = {}
 
     def observe(self, seconds: float, rules: list[RuleSpec], x: float | None = 0.5, reliable: bool = True) -> list[str]:
@@ -41,17 +41,19 @@ class ZoneEvaluatorTests(unittest.TestCase):
         self.assertEqual(["a", "b"], self.observe(10, rules))
         self.assertEqual([], self.observe(20, rules))
         self.assertEqual([], self.observe(21, rules, None))
-        self.assertEqual([], self.observe(22, rules))
-        self.assertEqual(["a", "b"], self.observe(32, rules))
+        self.assertEqual([], self.observe(22, rules, None))
+        self.assertEqual([], self.observe(23, rules))
+        self.assertEqual(["a", "b"], self.observe(33, rules))
 
     def test_boundary_margin_is_relative_to_zone_and_immediate_entry(self) -> None:
         rules = [RuleSpec("enter", "enter", 0), RuleSpec("exit", "exit", 0)]
         self.assertEqual(["enter"], self.observe(0, rules))
         self.assertEqual([], self.observe(1, rules, 0.805))
         self.assertEqual([], self.observe(2, rules, 0.799))
-        self.assertEqual(["exit"], self.observe(3, rules, 0.82))
-        self.assertEqual([], self.observe(4, rules, 0.805))
-        self.assertEqual(["enter"], self.observe(5, rules))
+        self.assertEqual([], self.observe(3, rules, 0.82))
+        self.assertEqual(["exit"], self.observe(4, rules, 0.82))
+        self.assertEqual([], self.observe(5, rules, 0.805))
+        self.assertEqual(["enter"], self.observe(6, rules))
 
     def test_empty_frame_is_exit_but_unknown_resets_dwell(self) -> None:
         rules = [RuleSpec("exit", "exit", 5)]
@@ -60,7 +62,9 @@ class ZoneEvaluatorTests(unittest.TestCase):
         self.observe(2, rules, None)
         self.assertEqual([], self.observe(6, rules, reliable=False))
         self.assertEqual([], self.observe(7, rules, None))
-        self.assertEqual(["exit"], self.observe(12, rules, None))
+        self.assertEqual([], self.observe(8, rules, None))
+        self.assertEqual([], self.observe(12, rules, None))
+        self.assertEqual(["exit"], self.observe(13, rules, None))
 
     def test_schedule_expiration_and_next_day_reset_dwell(self) -> None:
         rules = [RuleSpec("a", "enter", 10, "12:00", "12:01", "UTC")]
@@ -139,6 +143,38 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.notifications.acknowledge("second", event["event_id"])
         self.assertEqual([], self.notifications.pending("second")["items"])
 
+    def test_cooldown_starts_at_first_alert_and_suppresses_reentry_without_deferring_it(self) -> None:
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.enable()
+        self.observe(5)
+        first = self.events()[0]["event_id"]
+        self.observe(6, {"people": []})
+        self.observe(7)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+
+        self.observe(8, {"people": []})
+        self.observe(9, {"people": []})
+        # At 60s from enable, the last alert is only 55s old.
+        self.observe(60)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.observe(65)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+        self.observe(66, {"people": []})
+        self.observe(67, {"people": []})
+        self.observe(68)
+        self.assertEqual(2, len(self.events()))
+
+    def test_cooldown_ends_exactly_60_seconds_after_alert(self) -> None:
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.enable()
+        self.observe(5)
+        self.observe(63, {"people": []})
+        self.observe(64, {"people": []})
+        self.observe(65)
+        self.assertEqual(2, len(self.events()))
+
     def test_dwell_deduplication_reentry_and_out_of_order(self) -> None:
         self.enable([{"trigger": "enter", "hold_seconds": 10}] * 2)
         self.observe(0)
@@ -152,20 +188,21 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.observe(12)
         self.assertEqual(1, len(self.events()))
         self.observe(13, {"people": []})
-        self.observe(14)
-        self.observe(24)
+        self.observe(14, {"people": []})
+        self.observe(15)
+        self.observe(25)
         self.assertEqual(2, len(self.events()))
 
     def test_restart_resets_timers_but_preserves_notifications(self) -> None:
         self.enable([{"trigger": "enter", "hold_seconds": 10}])
         self.observe(0)
         self.observe(9)
-        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         self.observe(10)
         self.assertEqual([], self.events())
         self.observe(20)
         first = self.events()[0]["event_id"]
-        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         self.observe(21)
         self.assertEqual(first, self.events()[0]["event_id"])
 
@@ -438,9 +475,12 @@ class MonitoringConfigTests(unittest.TestCase):
     def test_defaults_and_invalid_values(self) -> None:
         self.assertEqual(20, MonitoringConfig().detection_loss_timeout_seconds)
         self.assertEqual(3, MonitoringConfig().zone_boundary_margin_percent)
+        self.assertEqual(2, MonitoringConfig().zone_exit_confirmation_frames)
+        self.assertEqual(60, MonitoringConfig().zone_alert_cooldown_seconds)
         for kwargs in (
             {"detection_loss_timeout_seconds": 0}, {"detection_loss_timeout_seconds": True},
             {"zone_boundary_margin_percent": float("nan")}, {"zone_boundary_margin_percent": 101},
+            {"zone_alert_cooldown_seconds": -1}, {"zone_exit_confirmation_frames": 0},
             {"observation_timeout_seconds": float("inf")}, {"observation_timeout_seconds": True},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):

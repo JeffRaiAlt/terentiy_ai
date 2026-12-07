@@ -52,3 +52,6 @@ keypoint_confidence_threshold = 0.25
 [clips]
 before_seconds = 15
 after_seconds = 15
+
+[zones]
+recommended_stand_seconds = 10
