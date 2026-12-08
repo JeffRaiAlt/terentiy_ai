@@ -205,6 +205,34 @@ class ServerSettingsTests(unittest.TestCase):
 
 
 class StorageAndSecurityTests(unittest.TestCase):
+    def test_feature_export_preserves_lying_rules_and_accepts_older_records(self) -> None:
+        rules = [
+            {"stage": "confirmation", "rule": name, "value": 1.0, "unit": "boolean",
+             "threshold": 1.0, "margin": 0.0, "score": 1.0, "weight": 0.0,
+             "passed": True, "skip_reason": None, "parameters": {"reason": name}}
+            for name in ("lying_position", "lower_body_at_upper_body_level")
+        ]
+        records = [
+            {"frame_id": "older", "analysis": {"fall": {"track_reports": [{"track_id": 1}]}}},
+            {"frame_id": "newer", "analysis": {"fall": {"track_reports": [{"track_id": 2, "rule_results": rules}]}}},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = export_feature_rows(records, Path(directory) / "features.csv")
+            with path.open(encoding="utf-8", newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertEqual(feature_fieldnames(), reader.fieldnames)
+                rows = list(reader)
+        self.assertEqual(2, len(rows))
+        for rule in rules:
+            prefix = "confirmation." + rule["rule"]
+            for field, value in rule.items():
+                if field in ("stage", "rule"):
+                    continue
+                expected = json.dumps(value, sort_keys=True) if field == "parameters" else "" if value is None else str(value)
+                self.assertEqual(expected, rows[1][prefix + "." + field])
+                self.assertEqual("", rows[0][prefix + "." + field])
+        self.assertEqual("2", rows[1]["feature_schema_version"])
+
     def test_feature_export_has_fixed_schema_and_preserves_rule_metadata(self) -> None:
         record = {
             "event_type": "ml_analysis", "frame_id": "frame-1", "agent_id": "agent-1",

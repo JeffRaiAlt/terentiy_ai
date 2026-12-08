@@ -20,7 +20,7 @@ from collections import defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from time import perf_counter
-from typing import Any
+from typing import Any, Protocol
 
 from terentiy_server.application.common import utc_iso
 from terentiy_server.application.service_interfaces import MlDiagnosticService, MlWorkItem
@@ -29,13 +29,14 @@ from terentiy_server.diagnostics.images import MlDebugImageWriter
 from terentiy_server.diagnostics.sink import NullMlDiagnosticSink
 from terentiy_server.domain.types import FallDecisionStatus
 from terentiy_server.ml.fall_rules import AngularVelocityFallRule, FallRuleConfig, HipDownwardSpeedFallRule
+from terentiy_server.ml.fall_rules.depthwise import DepthwiseFallRule
 from terentiy_server.ml.frame_report import FrameReport, FrameRuleEvaluator, TrackFrameReport
 from terentiy_server.ml.pose_rules import (AspectRatioPositionRule, BodyOrientationPositionRule, HeadAtHipRule,
                                            HipBelowBaselineRule, MinimumKeypointConfidenceRule,
                                            LowerBodyAtUpperBodyLevelRule, MinimumKeypointSpanRule, LyingPositionRule, TerminalBodyAngleRule,
                                            filter_keypoint_confidence)
 from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint, create_person_detector, create_pose_detector
-from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleResult
+from terentiy_server.ml.rule_interfaces import Keypoint, PoseObservation, PoseRule, RuleContext, RuleResult
 from terentiy_server.ml.tracking import TrackingRecovery, recovery_evidence, unambiguous_recoveries
 from terentiy_server.ml.pose_rules.geometry import body_axis_length
 from terentiy_server.ml.pose_rules.quality import pose_suitability
@@ -80,6 +81,49 @@ class _Track:
     observations: deque[PoseObservation]
 
 
+@dataclass(frozen=True)
+class _SelectedPose:
+    person_index: int
+    keypoints: tuple[Keypoint, ...]
+    confidence: float
+    crop_rotation_deg: int
+
+
+@dataclass(frozen=True)
+class TrackAssignment:
+    track_id: int
+    method: str
+    seconds_since_previous_pose: float | None
+
+
+@dataclass(frozen=True)
+class PersonObservation:
+    detection: PersonCandidate
+    keypoints: tuple[Keypoint, ...]
+    pose_confidence: float | None
+    pose_crop_rotation_deg: int | None
+    track: TrackAssignment | None
+
+
+@dataclass(frozen=True)
+class FrameExtraction:
+    """Observations in detector order, before fall evaluation or serialization."""
+
+    timestamp: datetime
+    people: tuple[PersonObservation, ...]
+    tracked_poses: list[PoseObservation]
+    pose_diagnostics: dict[str, Any]
+    tracking_diagnostics: list[dict[str, Any]]
+
+
+class FrameTraceSink(Protocol):
+    """Optional consumer of the observations and decisions used by the analyzer."""
+
+    def record_analysis(self, item: MlWorkItem, extraction: FrameExtraction, fall: dict[str, Any]) -> None: ...
+
+    def record_track_gap(self, item: MlWorkItem, track_id: int, missed: int, lost: bool) -> None: ...
+
+
 class ServerFrameAnalyzer:
     """Локальный для worker конвейер ML и краткая история треков.
 
@@ -95,6 +139,8 @@ class ServerFrameAnalyzer:
         config: MlConfig,
         diagnostics: MlDiagnosticService | None = None,
         debug_images: MlDebugImageWriter | None = None,
+        *,
+        trace_sink: FrameTraceSink | None = None,
     ) -> None:
         """Создать провайдеры и пустое состояние tracking.
 
@@ -106,6 +152,7 @@ class ServerFrameAnalyzer:
         self.config = config
         self.diagnostics = diagnostics or NullMlDiagnosticSink()
         self.debug_images = debug_images
+        self._trace_sink = trace_sink
         self.rules = FallRuleConfig.from_file(config.rules_path)
         self._rule_config = _configuration_snapshot(config, self.rules)
         self._rule_config_fingerprint = _configuration_fingerprint(self._rule_config)
@@ -209,26 +256,11 @@ class ServerFrameAnalyzer:
         # именно его и сами выполняют нужную для модели нормализацию/RGB-конверсию.
         image = self._decode_jpeg(jpeg)
         LOGGER.info("Frame decoded | frame_id=%s", item.frame_id)
-        # Person и pose запускаются отдельно: person-результат диагностический,
-        # а pose даёт keypoints, по которым считаются правила падения.
-        person_candidates = self._person_model.detect(image)
-        LOGGER.info("Person detection completed | frame_id=%s", item.frame_id)
-        people = self._people_json(person_candidates)
-        # Сбросить историю до применения hysteresis: независимый virtual MP4
-        # или перезапущенный virtual replay не должен получить track/cooldown
-        # от предыдущего фрагмента.
-        self._reset_changed_virtual_source(item)
-        self._reset_rewound_agent_timeline(item.agent_id, self._rule_time(item))
-        poses, pose_diagnostics = self._detect_poses(image, person_candidates, item.agent_id, self._rule_time(item))
-        LOGGER.info("Pose detection completed | frame_id=%s", item.frame_id)
-        # Привязка pose к прошлому bbox создаёт устойчивый track_id, затем rules
-        # получают историю только этого человека, а не всех людей в кадре.
-        observations = self._build_observations(item, poses, person_candidates)
-        LOGGER.info("Tracking completed | frame_id=%s", item.frame_id)
+        extraction = self.extract_frame(item, image)
         # Cooldown — продуктовая защита от дубликатов событий. Он должен идти
         # по реальному времени захвата кадра, а не по времени внутри MP4,
         # которое используется только для физических скоростей pose-правил.
-        fall = self._detect_fall(item.agent_id, item.captured_at, observations, self._rule_time(item))
+        fall = self._detect_fall(item.agent_id, item.captured_at, extraction.tracked_poses, extraction.timestamp)
         LOGGER.info("Fall rules completed | frame_id=%s", item.frame_id)
         # Формат результата для обработки, временной контрольной точки и события
         # падения. В завершённом кадре полный результат повторно не сохраняется.
@@ -242,14 +274,16 @@ class ServerFrameAnalyzer:
                 "person_provider": self._person_model.name,
                 "pose_provider": self._pose_model.name,
             },
-            "people": people,
-            "poses": [self._observation_json(observation) for observation in observations],
-            "pose_diagnostics": pose_diagnostics,
-            "tracking": self._tracking_diagnostics,
+            "people": self._people_json([person.detection for person in extraction.people]),
+            "poses": [self._observation_json(observation) for observation in extraction.tracked_poses],
+            "pose_diagnostics": extraction.pose_diagnostics,
+            "tracking": extraction.tracking_diagnostics,
             "rule_configuration": {"fingerprint": self._rule_config_fingerprint, "values": self._rule_config},
             "fall": fall,
             "processing_time_ms": round((perf_counter() - started) * 1000, 3),
         }
+        if self._trace_sink is not None:
+            self._trace_sink.record_analysis(item, extraction, fall)
         # Visual evidence is intentionally best-effort and opt-in.  It uses the
         # already decoded image and the final, tracked analysis, therefore it
         # cannot affect inference, rules or the durable queue result.
@@ -286,6 +320,40 @@ class ServerFrameAnalyzer:
         })
         return analysis, bool(fall["detected"])
 
+    def extract_frame(self, item: MlWorkItem, image: Any) -> FrameExtraction:
+        """Extract observations from a decoded BGR frame in stream order."""
+        people = self._person_model.detect(image)
+        LOGGER.info("Person detection completed | frame_id=%s", item.frame_id)
+        timestamp = self._rule_time(item)
+        self._reset_changed_virtual_source(item)
+        self._reset_rewound_agent_timeline(item.agent_id, timestamp)
+        selected, pose_diagnostics = self._select_poses(image, people, item.agent_id, timestamp)
+        LOGGER.info("Pose detection completed | frame_id=%s", item.frame_id)
+        poses = [(people[pose.person_index].bbox_xyxy, pose.keypoints) for pose in selected]
+        pose_boxes = {bbox for bbox, _ in poses}
+        # Preserve the tracker's input order and bbox exclusion rule.
+        person_only = [index for index, person in enumerate(people) if person.bbox_xyxy not in pose_boxes]
+        tracked_poses, assignments = self._track_observations(
+            item, poses, [people[index].bbox_xyxy for index in person_only], has_people=bool(people),
+        )
+        LOGGER.info("Tracking completed | frame_id=%s", item.frame_id)
+        tracking_order = [pose.person_index for pose in selected] + person_only
+        tracks_by_person = {tracking_order[index]: track for index, track in assignments.items()}
+        poses_by_person = {pose.person_index: pose for pose in selected}
+        observations = []
+        for index, person in enumerate(people):
+            pose = poses_by_person.get(index)
+            observations.append(PersonObservation(
+                detection=person,
+                keypoints=pose.keypoints if pose is not None else (),
+                pose_confidence=pose.confidence if pose is not None else None,
+                pose_crop_rotation_deg=pose.crop_rotation_deg if pose is not None else None,
+                track=tracks_by_person.get(index),
+            ))
+        return FrameExtraction(
+            timestamp, tuple(observations), tracked_poses, pose_diagnostics, self._tracking_diagnostics,
+        )
+
     @staticmethod
     def _decode_jpeg(content: bytes) -> Any:
         """Преобразовать байты media asset в BGR ndarray OpenCV.
@@ -313,6 +381,13 @@ class ServerFrameAnalyzer:
         self, image: Any, people: list[PersonCandidate], agent_id: str | None = None,
         rule_at: datetime | None = None,
     ) -> tuple[list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]], dict[str, Any]]:
+        selected, diagnostics = self._select_poses(image, people, agent_id, rule_at)
+        return [(people[pose.person_index].bbox_xyxy, pose.keypoints) for pose in selected], diagnostics
+
+    def _select_poses(
+        self, image: Any, people: list[PersonCandidate], agent_id: str | None = None,
+        rule_at: datetime | None = None,
+    ) -> tuple[list[_SelectedPose], dict[str, Any]]:
         """Запустить pose внутри bbox каждого человека и вернуть общие координаты.
 
         Top-down путь сохраняет прежнее поведение edge-агента: расширенный crop
@@ -320,7 +395,7 @@ class ServerFrameAnalyzer:
         повторяется после поворота crop на 90°. Bbox person detector-а остаётся bbox для tracker-а,
         поэтому смена pose-provider не дестабилизирует track_id.
         """
-        result: list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]] = []
+        result: list[_SelectedPose] = []
         raw_candidates, rejected_by_rule = 0, {
             "MinimumKeypointSpanRule.initial": 0,
             "MinimumKeypointSpanRule.tracked": 0,
@@ -369,7 +444,9 @@ class ServerFrameAnalyzer:
                         rejected_by_rule[name] = rejected_by_rule.get(name, 0) + 1
                     else:
                         usable_count += 1
-                        evaluated.append((quality.rank, rotated, restored))
+                        evaluated.append((quality.rank, _SelectedPose(
+                            person_index, restored, candidate.confidence, 90 if rotated else 0,
+                        )))
                 best = max(pass_results, key=lambda quality: (quality.rejection is None, quality.rank), default=None)
                 person_attempts.append({"orientation": "rotated_90" if rotated else "original",
                                         "raw_candidates": len(candidates), "usable_candidates": usable_count,
@@ -380,9 +457,10 @@ class ServerFrameAnalyzer:
                 attempts.append({"person_index": person_index, "selected": None, "attempts": person_attempts})
                 continue
             # max is stable: an equally usable rotated result never replaces the original.
-            _, rotated, keypoints = max(evaluated, key=lambda entry: entry[0])
-            result.append((person.bbox_xyxy, keypoints))
-            attempts.append({"person_index": person_index, "selected": "rotated_90" if rotated else "original",
+            _, selected = max(evaluated, key=lambda entry: entry[0])
+            result.append(selected)
+            attempts.append({"person_index": person_index,
+                             "selected": "rotated_90" if selected.crop_rotation_deg else "original",
                              "attempts": person_attempts})
         rejected = {name: count for name, count in rejected_by_rule.items() if count}
         return result, {"raw_candidates": raw_candidates, "accepted_candidates": len(result),
@@ -435,9 +513,6 @@ class ServerFrameAnalyzer:
         недавние треки по положению и torso keypoints. Person без pose также
         участвует в сопоставлении один-к-одному, но не создаёт observation.
         """
-        rule_at = self._rule_time(item)
-        self._reset_rewound_agent_timeline(item.agent_id, rule_at)
-        tracks = self._tracks[item.agent_id]
         # Pose строится внутри person bbox и сохраняет этот bbox без изменения.
         # Оставляем только людей, для которых pose в текущем кадре не получена:
         # такой bbox удерживает track, но не создаёт новую pose-observation.
@@ -446,6 +521,18 @@ class ServerFrameAnalyzer:
             person.bbox_xyxy for person in (people or [])
             if person.bbox_xyxy not in pose_boxes
         ]
+        observations, _ = self._track_observations(item, poses, people_without_pose, has_people=bool(people))
+        return observations
+
+    def _track_observations(
+        self, item: MlWorkItem,
+        poses: list[tuple[tuple[float, float, float, float], tuple[Keypoint, ...]]],
+        people_without_pose: list[tuple[float, float, float, float]],
+        *, has_people: bool,
+    ) -> tuple[list[PoseObservation], dict[int, TrackAssignment]]:
+        rule_at = self._rule_time(item)
+        self._reset_rewound_agent_timeline(item.agent_id, rule_at)
+        tracks = self._tracks[item.agent_id]
         detections = poses + [(bbox, ()) for bbox in people_without_pose]
         unmatched = set(range(len(detections)))
         assignments: dict[int, int] = {}
@@ -492,10 +579,14 @@ class ServerFrameAnalyzer:
             if index >= len(poses):
                 tracks[track_id].bbox_xyxy = detections[index][0]
                 tracks[track_id].missed = 0
+        trace_sink = getattr(self, "_trace_sink", None)
         for track_id, track in list(tracks.items()):
             if track_id not in used_tracks:
                 track.missed += 1
-                if track.missed > self.config.tracking_max_consecutive_pose_misses:
+                lost = track.missed > self.config.tracking_max_consecutive_pose_misses
+                if trace_sink is not None:
+                    trace_sink.record_track_gap(item, track_id, track.missed, lost)
+                if lost:
                     pending = getattr(self, "_pending_candidates", {})
                     candidate_key = (item.agent_id, track_id)
                     expires_at = pending.get(candidate_key)
@@ -503,7 +594,7 @@ class ServerFrameAnalyzer:
                     # Иначе это может быть потеря/смена track_id той же видимой
                     # персоны (либо уход одного человека при наличии другого),
                     # но не доказательство лежания на полу.
-                    if expires_at is not None and rule_at <= expires_at and not people:
+                    if expires_at is not None and rule_at <= expires_at and not has_people:
                         if not hasattr(self, "_disappeared_candidates"):
                             self._disappeared_candidates = defaultdict(list)
                         self._disappeared_candidates[item.agent_id].append(track_id)
@@ -512,7 +603,9 @@ class ServerFrameAnalyzer:
                     getattr(self, "_counterfactual_baselines", {}).pop(candidate_key, None)
                     confirmation_started_at = getattr(self, "_confirmation_started_at", {}).pop(candidate_key, None)
                     last_confirmation_at = getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
-                    if confirmation_started_at is not None and not (expires_at is not None and rule_at <= expires_at and not people):
+                    if confirmation_started_at is not None and not (
+                        expires_at is not None and rule_at <= expires_at and not has_people
+                    ):
                         if not hasattr(self, "_confirmation_continuity_events"):
                             self._confirmation_continuity_events = defaultdict(list)
                         last_observed_at = last_confirmation_at or (track.observations[-1].captured_at if track.observations else rule_at)
@@ -523,6 +616,7 @@ class ServerFrameAnalyzer:
                         })
                     del tracks[track_id]
         observations: list[PoseObservation] = []
+        track_assignments: dict[int, TrackAssignment] = {}
         self._tracking_diagnostics = []
         # History ограничена временем, а не числом кадров: частота камеры может
         # меняться, но физический интервал правила должен остаться постоянным.
@@ -536,6 +630,11 @@ class ServerFrameAnalyzer:
             track = tracks[track_id]
             track.bbox_xyxy, track.missed = bbox, 0
             observation = PoseObservation(rule_at, track_id, bbox, keypoints)
+            previous_pose = track.observations[-1] if track.observations else None
+            track_assignments[index] = TrackAssignment(
+                track_id, methods[index],
+                (rule_at - previous_pose.captured_at).total_seconds() if previous_pose is not None else None,
+            )
             while track.observations and track.observations[0].captured_at < cutoff:
                 track.observations.popleft()
             track.observations.append(observation)
@@ -546,11 +645,16 @@ class ServerFrameAnalyzer:
             })
         for index, track_id in assignments.items():
             if index >= len(poses):
+                history = tracks[track_id].observations
+                track_assignments[index] = TrackAssignment(
+                    track_id, methods[index],
+                    (rule_at - history[-1].captured_at).total_seconds() if history else None,
+                )
                 self._tracking_diagnostics.append({
                     "track_id": track_id, "method": methods[index], "pose_missing": True,
                     **recovery_details.get(index, {}),
                 })
-        return observations
+        return observations, track_assignments
 
     def _reset_rewound_agent_timeline(self, agent_id: str, rule_at: datetime) -> None:
         """Начать новую virtual-сессию, если её шкала времени пошла назад.
@@ -887,7 +991,32 @@ class ServerFrameAnalyzer:
                 counterfactual_rule_results=counterfactual_results,
             )
 
-            if not candidate_started_now and not candidate_was_pending:
+            confirmation_held = (
+                confirmation_score_passed
+                and confirmation_duration >= self.rules.confirmation_minimum_duration_seconds
+            )
+            if (not confirmation_held and getattr(self.rules, "depthwise_enabled", False)
+                    and max(self.rules.minimum_candidate_score, self.rules.minimum_confirmation_score) <= 1.0):
+                depthwise = DepthwiseFallRule(max(0.6, self.rules.confirmation_minimum_duration_seconds)).evaluate(
+                    RuleContext(observation, history, self.config.pose.keypoint_confidence_threshold,
+                                self.rules.body_axis_minimum_length_ratio),
+                )
+                track_report = replace(track_report, rule_results=track_report.rule_results + (depthwise,))
+                if depthwise.passed and depthwise.value is not None:
+                    confirmation_held = True
+                    confirmation_duration = depthwise.value
+                    candidate_score = confirmation_score = depthwise.weight
+                    track_report = replace(
+                        track_report, candidate_score=candidate_score, confirmation_score=confirmation_score,
+                        candidate_active=True,
+                        confirmation_started_at=observation.captured_at - timedelta(seconds=confirmation_duration),
+                        confirmation_duration_seconds=confirmation_duration,
+                        confirmation_required_duration_seconds=depthwise.threshold,
+                        confirmation_reset_reason=None, confirmation_wait_reason=None,
+                        confirmation_missing_gap_seconds=0.0,
+                    )
+
+            if not candidate_active and not confirmation_held:
                 self._confirmation_started_at.pop(candidate_key, None)
                 getattr(self, "_confirmation_last_observed_at", {}).pop(candidate_key, None)
                 track_reports.append(track_report)
@@ -896,10 +1025,6 @@ class ServerFrameAnalyzer:
             # Динамическое движение обычно заканчивается раньше, чем становится
             # ясно, что человек остался лежать. Поэтому однажды открытый candidate
             # продолжает ждать confirmation на следующих кадрах этого track-а.
-            confirmation_held = (
-                confirmation_score_passed
-                and confirmation_duration >= self.rules.confirmation_minimum_duration_seconds
-            )
             if not confirmation_held:
                 status = FallDecisionStatus.CANDIDATE
                 priority = 1
@@ -931,7 +1056,7 @@ class ServerFrameAnalyzer:
                     "confirmation_score": confirmation_score,
                     "confirmation_score_required": self.rules.minimum_confirmation_score,
                     "confirmation_duration_seconds": confirmation_duration,
-                    "confirmation_duration_required_seconds": self.rules.confirmation_minimum_duration_seconds,
+                    "confirmation_duration_required_seconds": track_report.confirmation_required_duration_seconds,
                 },
                 event_key,
             ))

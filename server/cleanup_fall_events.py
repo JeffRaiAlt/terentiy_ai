@@ -3,7 +3,8 @@
 By default the script only shows what would be removed.  Pass ``--apply`` to
 commit the deletion.  Captured frames, their JPEG media and ML jobs are kept;
 only ``fall_events``, their ``upload_clip`` commands and clip MP4 media are
-removed.
+removed. ``--reset-runtime`` also clears stream history while preserving device
+registration, tokens, zones and their reference images.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import delete, exists, func, or_, select, text
 
 
 SERVER_DIR = Path(__file__).resolve().parent
@@ -37,6 +38,12 @@ from terentiy_server.persistence.entities import (  # noqa: E402
     MediaAsset,
     MlJob,
     MobileDevice,
+    CameraMonitoringState,
+    MonitoringAcknowledgement,
+    MonitoringEvent,
+    Zone,
+    ZoneBinding,
+    ZoneBindingSession,
 )
 from terentiy_server.persistence.storage import FileSystemMediaStorage  # noqa: E402
 
@@ -82,6 +89,10 @@ def _arguments() -> argparse.Namespace:
             "Reset all application tables and all media files. Requires --apply; "
             "cannot be combined with --agent-id or --before."
         ),
+    )
+    parser.add_argument(
+        "--reset-runtime", action="store_true",
+        help="Clear frames, jobs, events and commands while keeping device registration and zone reference images.",
     )
     return parser.parse_args()
 
@@ -155,8 +166,61 @@ def _reset_all(settings: ServerSettings, sessions: object, apply: bool) -> None:
         raise SystemExit(1)
 
 
+def _reset_runtime(settings: ServerSettings, sessions: object, apply: bool) -> None:
+    """Reset stream history while retaining identity and usable zone references.
+
+    API, worker and agent must be stopped while this operation runs.
+    """
+    transient = (
+        MonitoringAcknowledgement, MonitoringEvent, CameraMonitoringState,
+        AgentCommand, FallEvent, MlJob, AgentMlLease,
+    )
+    reference_frame = or_(
+        exists().where(or_(Zone.reference_frame_id == CapturedFrame.id, Zone.reference_media_id == CapturedFrame.media_id)),
+        exists().where(ZoneBinding.validated_frame_id == CapturedFrame.id),
+        exists().where(or_(ZoneBindingSession.last_observation_json["frame_id"].as_string() == CapturedFrame.id, ZoneBindingSession.last_observation_json["media_id"].as_string() == CapturedFrame.media_id)),
+    )
+    with sessions() as session:  # type: ignore[operator]
+        retained_frames = select(CapturedFrame.media_id).where(reference_frame)
+        removable_media = ~or_(
+            MediaAsset.id.in_(retained_frames),
+            exists().where(Zone.reference_media_id == MediaAsset.id),
+            exists().where(ZoneBindingSession.last_observation_json["media_id"].as_string() == MediaAsset.id),
+        )
+        counts = {model.__tablename__: session.scalar(select(func.count()).select_from(model)) for model in transient}
+        counts["captured_frames"] = session.scalar(select(func.count()).select_from(CapturedFrame).where(~reference_frame))
+        media = list(session.scalars(select(MediaAsset).where(removable_media)))
+        keys = [item.storage_key for item in media]
+        counts["media_assets"] = len(media)
+        print("Runtime reset: registration, tokens, zones and zone reference images are kept.")
+        print("Stop API, worker and agent before applying this reset.")
+        print("  " + ", ".join(f"{name}={count}" for name, count in counts.items()))
+        if not apply:
+            print("Dry run only. Re-run with --reset-runtime --apply.")
+            return
+        for model in transient:
+            session.execute(delete(model))
+        session.execute(delete(CapturedFrame).where(~reference_frame))
+        session.execute(delete(MediaAsset).where(removable_media))
+        session.commit()
+    storage = FileSystemMediaStorage(settings.storage.root_directory)
+    failures = []
+    for key in keys:
+        try:
+            storage.delete(key)
+        except OSError as error:
+            failures.append(f"{key}: {error}")
+    print("Runtime reset complete; device registration retained.")
+    if failures:
+        print("Database cleared; these files need manual removal:")
+        print("\n".join(failures))
+        raise SystemExit(1)
+
+
 def main() -> None:
     arguments = _arguments()
+    if arguments.reset_runtime and (arguments.reset_all or arguments.agent_id or arguments.before):
+        raise SystemExit("--reset-runtime cannot be combined with --reset-all, --agent-id or --before")
     if arguments.reset_all and (arguments.agent_id or arguments.before):
         raise SystemExit("--reset-all cannot be combined with --agent-id or --before")
     if arguments.reset_all and not arguments.apply:
@@ -166,6 +230,9 @@ def main() -> None:
     sessions = create_session_factory(engine)
 
     try:
+        if arguments.reset_runtime:
+            _reset_runtime(settings, sessions, arguments.apply)
+            return
         if arguments.reset_all:
             _reset_all(settings, sessions, arguments.apply)
             return

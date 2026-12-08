@@ -1,0 +1,67 @@
+# Самодостаточный снимок конфигурации data-extractor-а. Он не читает
+# server/config/server.toml и не зависит от server/.env.local.
+# Служебные секции ниже нужны только валидатору ServerSettings: data-extractor
+# использует исключительно [ml] и не подключается к базе данных.
+
+[logging]
+console = true
+
+[server]
+
+[database]
+url = "postgresql+psycopg://score:score@localhost/score"
+
+[storage]
+root_directory = "."
+
+[security]
+token_pepper = "score-data-extractor-only"
+
+[installation_codes]
+path = "installation-codes.toml"
+
+[worker]
+
+[clips]
+
+[ml]
+# Устройство inference именно этого data-extractor-а.
+device = "cuda:0"
+rules_path = "fall-rules.toml"
+tracking_history_seconds = 15
+tracking_max_consecutive_pose_misses = 4
+tracking_iou_threshold = 0.2
+fall_cooldown_seconds = 10
+
+[ml.person]
+# Провайдер: ultralytics, rtmdet, dfine или rfdetr_large.
+# При переключении меняйте вместе provider, weights и image_size:
+# ultralytics: ../../../server/models/yolo26l.pt, 640
+# rtmdet: ../../../server/models/rtmdet-m-person.onnx, 640
+# dfine: ../../../server/models/dfine_m_coco.onnx, 640
+# rfdetr_large: ../../../server/models/rf-detr-large-2026.pth, 704
+provider = "rfdetr_large"
+# Путь к тем же весам, что использует production server.
+weights = "../../../server/models/rf-detr-large-2026.pth"
+# Минимальная уверенность bbox человека.
+confidence_threshold = 0.25
+# IoU-порог подавления дублирующих bbox (NMS) у детектора.
+# D-FINE и RF-DETR этот параметр не используют.
+iou_threshold = 0.45
+# Размер входа модели в пикселях.
+image_size = 704
+
+[ml.pose]
+provider = "ultralytics"
+weights = "../../../server/models/yolo26l-pose.pt"
+confidence_threshold = 0.1
+keypoint_confidence_threshold = 0.15
+iou_threshold = 0.45
+image_size = 640
+mediapipe_num_poses = 1
+mediapipe_min_pose_detection_confidence = 0.5
+mediapipe_min_pose_presence_confidence = 0.5
+mediapipe_min_tracking_confidence = 0.5
+onnx_detector_weights = "../../../server/models/yolo26m.onnx"
+onnx_person_detector = "yolo"
+top_down_crop_margin_ratio = 0.20

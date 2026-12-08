@@ -157,3 +157,8 @@ enabled = true
 maximum_below_upper_body_baseline_heights = 0.20
 # Вес правила в сумме confirmation score.
 weight = 1.0
+
+[depthwise_fall]
+# Быстрый переход из вертикальной позы в устойчивую низкую или широкую
+# позу на том же треке.
+enabled = true

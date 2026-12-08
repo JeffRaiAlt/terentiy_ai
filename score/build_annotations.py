@@ -8,6 +8,7 @@ import json
 import subprocess
 from collections import defaultdict
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 ROOT = Path(__file__).resolve().parent
@@ -46,18 +47,29 @@ def video_metadata(path: Path) -> tuple[float, int, int, int]:
     return fps, int(stream["nb_frames"]), int(stream["width"]), int(stream["height"])
 
 
-def read_manifest(path: Path) -> dict[str, dict[str, str]]:
+def read_manifest(path: Path) -> tuple[tuple[str, ...], dict[str, dict[str, str]]]:
     if not path.is_file():
-        return {}
-    with path.open("r", encoding="utf-8", newline="") as stream:
-        return {row["clip_id"]: row for row in csv.DictReader(stream) if row.get("clip_id")}
+        return (), {}
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = tuple(reader.fieldnames or ())
+        rows = {row["clip_id"]: row for row in reader if row.get("clip_id")}
+        return fields, rows
 
 
 def write_csv(path: Path, fields: tuple[str, ...], rows: list[dict[str, object]]) -> None:
-    with path.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
+    stream = NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False,
+    )
+    temporary_path = Path(stream.name)
+    try:
+        with stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def load_annotation(path: Path) -> dict[str, object]:
@@ -220,9 +232,12 @@ def clip_info(path: Path, actions: list[dict], n_frames: int, fps: float) -> dic
     return {field: info[field] for field in SCENARIO_FIELDS if field != "occlusion"} | {"occlusion": list(levels)[worst]}
 
 
-def prepare_dataset(name: str, source_id: str | None) -> tuple[list, dict]:
+def prepare_dataset(
+    name: str, source_id: str | None,
+) -> tuple[tuple[str, ...], list[dict[str, object]], dict]:
     dataset = DATA_ROOT / name
-    existing = read_manifest(dataset / "manifest.csv")
+    old_fields, existing = read_manifest(dataset / "manifest.csv")
+    fields = MANIFEST_FIELDS + tuple(field for field in old_fields if field not in MANIFEST_FIELDS)
     manifest, events = [], {}
     videos = sorted((dataset / "videos").glob("*.mp4"))
     if not videos:
@@ -235,17 +250,19 @@ def prepare_dataset(name: str, source_id: str | None) -> tuple[list, dict]:
         fps, n_frames, width, height = video_metadata(video)
         actions, presence = parse_json(annotation, clip_id, n_frames, width, height)
         info = clip_info(annotation, actions, n_frames, fps)
-        source = source_id if source_id is not None else existing.get(clip_id, {}).get("source_id", "")
+        previous = existing.get(clip_id, {})
+        source = source_id if source_id is not None else (previous.get("source_id") or "")
         if source:
             sources = read_sources()
             if source not in sources:
                 raise ValueError(f"{clip_id}: unknown source_id={source}")
-        manifest.append(dict.fromkeys(MANIFEST_FIELDS, "") | {
+        manifest.append({
+            **previous,
             "clip_id": clip_id, "video_file": video.name, "source_id": source,
             "fps": f"{fps:.9g}", "n_frames": n_frames, "width": width, "height": height, **info,
         })
         events[clip_id] = {"actions": actions, "presence": presence}
-    return manifest, events
+    return fields, manifest, events
 
 
 def read_sources() -> set[str]:
@@ -263,10 +280,10 @@ def main() -> int:
         seen.add(key)
     names = ("fall", "adl") if args.dataset == "all" else (args.dataset,)
     prepared = [(name, *prepare_dataset(name, args.source_id)) for name in names]
-    for name, manifest, events in prepared:
+    for name, fields, manifest, events in prepared:
         if not args.check:
             dataset = DATA_ROOT / name
-            write_csv(dataset / "manifest.csv", MANIFEST_FIELDS, manifest)
+            write_csv(dataset / "manifest.csv", fields, manifest)
             (dataset / "actions.json").write_text(
                 json.dumps({"schema_version": 2, "clips": events}, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",

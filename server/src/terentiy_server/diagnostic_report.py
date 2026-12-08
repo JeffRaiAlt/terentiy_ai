@@ -20,7 +20,7 @@ from terentiy_server.config.settings import ServerSettings, config_path_from_env
 
 
 MOSCOW = timezone(timedelta(hours=3), name="MSK")
-FEATURE_SCHEMA_VERSION = "1"
+FEATURE_SCHEMA_VERSION = "2"
 FEATURE_RULES = (
     ("quality", "minimum_keypoint_confidence"),
     ("quality", "minimum_keypoint_span"),
@@ -32,6 +32,8 @@ FEATURE_RULES = (
     ("confirmation", "hip_below_baseline"),
     ("confirmation", "head_at_hip"),
     ("confirmation", "track_disappearance"),
+    ("confirmation", "lower_body_at_upper_body_level"),
+    ("confirmation", "lying_position"),
 )
 FEATURE_RESULT_FIELDS = ("value", "unit", "threshold", "margin", "score", "weight", "passed", "skip_reason", "parameters")
 FEATURE_BASE_FIELDS = (

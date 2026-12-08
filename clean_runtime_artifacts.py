@@ -1,4 +1,4 @@
-"""Clean generated Terentiy runtime artifacts without touching configuration or identity."""
+"""Clean generated runtime files; database, configuration and identity are retained."""
 
 from __future__ import annotations
 
@@ -64,6 +64,8 @@ def clean(*, apply: bool) -> int:
             removed += 1
     verb = "Removed" if apply else "Would remove"
     print(f"{verb} {removed} generated runtime artifact(s).")
+    print("Database records are not removed. Stop API, worker and agent before cleaning files.")
+    print("To clear database history while keeping registration, use server/cleanup_fall_events.py --reset-runtime --apply.")
     if not apply:
         print("Dry run only. Re-run with --apply to perform deletion.")
     return removed
@@ -77,8 +79,7 @@ def main() -> None:
         "--apply", action="store_true", help="perform deletion (without it the script is a dry run)"
     )
     arguments = parser.parse_args()
-    apply = True
-    clean(apply=apply)
+    clean(apply=arguments.apply)
 
 
 if __name__ == "__main__":

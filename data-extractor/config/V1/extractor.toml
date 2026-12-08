@@ -1,0 +1,38 @@
+[extraction]
+server_config = "server.toml"
+frame_selection = "every_source_frame"
+jpeg_roundtrip = true
+timestamp_source = "container_pts"
+
+[[extraction.sources]]
+dataset = "fall"
+manifest = "../../../score/data/fall/manifest.csv"
+videos_directory = "../../../score/data/fall/videos"
+
+[[extraction.sources]]
+dataset = "adl"
+manifest = "../../../score/data/adl/manifest.csv"
+videos_directory = "../../../score/data/adl/videos"
+
+[output]
+directory = "../../tables"
+
+[validation]
+fps_tolerance = 0.001
+
+[windows]
+step_seconds = 0.5
+history_seconds = 2.0
+positive_seconds = 1.0
+candidate_steps_seconds = [0.25, 0.5, 1.0]
+
+[clip_dataset]
+interval_seconds = 1.0
+
+[frame_quality]
+long_side_pixels = 640
+dark_threshold = 16
+bright_threshold = 239
+fast_threshold = 20
+bbox_long_side_pixels = 256
+bbox_min_side_pixels = 16

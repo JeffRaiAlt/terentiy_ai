@@ -48,6 +48,7 @@ class FallRuleConfig:
     hip_below_baseline_weight: float
     head_at_hip_weight: float
     track_disappearance_weight: float
+    depthwise_enabled: bool = False
 
     @classmethod
     def from_file(cls, path: Path) -> "FallRuleConfig":
@@ -91,6 +92,7 @@ class FallRuleConfig:
             hip_below_baseline_weight=float(confirmation.get("hip_below_baseline_weight", 1.0)),
             head_at_hip_weight=float(confirmation.get("head_at_hip_weight", 1.0)),
             track_disappearance_weight=float(confirmation.get("track_disappearance_weight", 1.0)),
+            depthwise_enabled=bool(data.get("depthwise_fall", {}).get("enabled", False)),
         )
         if result.minimum_candidate_score <= 0 or result.minimum_confirmation_score <= 0:
             raise ValueError("Fall score thresholds must be positive")

@@ -8,6 +8,7 @@ import hashlib
 import json
 import sys
 import tomllib
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -21,7 +22,9 @@ sys.path.insert(0, str(REPOSITORY_DIRECTORY / "server" / "src"))
 
 from terentiy_server.application.service_interfaces import MlWorkItem  # noqa: E402
 from terentiy_server.config.settings import ServerSettings  # noqa: E402
+from terentiy_server.domain.types import PoseProvider  # noqa: E402
 from terentiy_server.ml.analyzer import ServerFrameAnalyzer  # noqa: E402
+from terentiy_server.ml.providers import COCO_KEYPOINT_NAMES, MEDIAPIPE_KEYPOINT_NAMES  # noqa: E402
 
 
 SCENARIO_FIELDS = ("lighting", "pose", "distance", "occlusion", "distractors", "people", "room")
@@ -33,6 +36,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--clip-set", type=Path, required=True)
     parser.add_argument("--run-id")
+    parser.add_argument("--no-table-export", action="store_true", help="Run the scorer without training tables")
     parser.add_argument("--run-path-file", type=Path, help="Write the completed run directory here for launchers; independent of library stdout")
     return parser.parse_args()
 
@@ -64,13 +68,16 @@ def load_clip_ids(path: Path) -> list[str]:
 
 
 def load_manifest(path: Path) -> dict[str, dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as stream:
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    required = {"clip_id", "video_file", "fps", "n_frames", *SCENARIO_FIELDS}
+    # pose and room belong to the legacy schema; current CVAT manifests omit them.
+    required = {"clip_id", "video_file", "fps", "n_frames", *(set(SCENARIO_FIELDS) - {"pose", "room"})}
     if not rows or not required.issubset(rows[0]):
         raise ValueError(f"Manifest must have header: {','.join(sorted(required))}")
     result: dict[str, dict[str, str]] = {}
     for row in rows:
+        for field in ("pose", "room"):
+            row.setdefault(field, "")
         clip_id = str(row.get("clip_id", "")).strip()
         if not clip_id or clip_id in result:
             raise ValueError(f"Manifest contains missing or duplicate clip_id: {clip_id!r}")
@@ -93,7 +100,11 @@ def index_videos(directory: Path) -> dict[str, Path]:
 
 
 def load_annotations(path: Path) -> dict[str, dict[str, Any]]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    path = path.resolve()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid events JSON: {path}:{error.lineno}:{error.colno}: {error.msg}") from error
     clips = payload.get("clips") if isinstance(payload, dict) else None
     if not isinstance(clips, dict):
         raise ValueError(f"Events JSON must contain object 'clips': {path}")
@@ -101,19 +112,25 @@ def load_annotations(path: Path) -> dict[str, dict[str, Any]]:
     for clip_id, clip_events in clips.items():
         actions = clip_events.get("actions") if isinstance(clip_events, dict) else None
         if not isinstance(clip_id, str) or not isinstance(actions, list):
-            raise ValueError(f"Invalid clip event entry: {clip_id!r}")
+            raise ValueError(f"Invalid clip event entry in {path}: clip_id={clip_id!r}")
         falls = [item for item in actions if isinstance(item, dict) and item.get("action") == "fall"]
         if len(falls) > 1:
-            raise ValueError(f"Only one fall per clip is supported by V1: {clip_id!r}")
+            raise ValueError(f"Only one fall per clip is supported by V1: {path}, clip_id={clip_id!r}")
         if not falls:
             continue
         fall = falls[0]
+        context = f"{path} | clips[{clip_id!r}].actions[{actions.index(fall)}]"
+        missing = [key for key in ("touch_floor_frame", "start_action_frame") if key not in fall]
+        if missing:
+            raise ValueError(f"Invalid fall annotation: {context} | missing required fields: {', '.join(missing)} | action={fall!r}")
         try:
             frame, fall_start_frame = int(fall["touch_floor_frame"]), int(fall["start_action_frame"])
             if frame < 0 or fall_start_frame < 0 or fall_start_frame >= frame:
                 raise ValueError
-        except ValueError as error:
-            raise ValueError(f"Invalid fall frames for clip_id={clip_id}") from error
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError(
+                f"Invalid fall frames: {context} | expected 0 <= start_action_frame < touch_floor_frame | action={fall!r}"
+            ) from error
         result[clip_id] = {"has_fall": True, "fall_start_frame": fall_start_frame, "touch_floor_frame": frame}
     return result
 
@@ -143,6 +160,7 @@ def main() -> int:
     evaluation_started = perf_counter()
     arguments = parse_arguments()
     config_path, clip_set_path = arguments.config.resolve(), arguments.clip_set.resolve()
+    print(f"[fail-detect] Config: {config_path}\n[fail-detect] Clip set: {clip_set_path}", file=sys.stderr, flush=True)
     data = load_toml(config_path)
     evaluation, output = data.get("evaluation"), data.get("output")
     if not isinstance(evaluation, dict) or not isinstance(output, dict):
@@ -153,6 +171,7 @@ def main() -> int:
     if not isinstance(source_configs, list) or not source_configs:
         raise ValueError("evaluation.sources must contain at least one source")
     manifest: dict[str, dict[str, str]] = {}
+    clip_keys: dict[str, str] = {}
     annotations: dict[str, dict[str, Any]] = {}
     video_paths: dict[str, Path] = {}
     for source in source_configs:
@@ -161,10 +180,15 @@ def main() -> int:
         manifest_path = resolve_path(config_path, str(source["manifest"]))
         actions_path = resolve_path(config_path, str(source["actions_file"]))
         videos_directory = resolve_path(config_path, str(source["videos_directory"]))
+        print(
+            f"[fail-detect] Manifest: {manifest_path}\n[fail-detect] Annotations: {actions_path}\n[fail-detect] Videos: {videos_directory}",
+            file=sys.stderr, flush=True,
+        )
         for clip_id, row in load_manifest(manifest_path).items():
             if clip_id in manifest:
                 raise ValueError(f"Duplicate clip_id in manifests: {clip_id}")
             manifest[clip_id] = row
+            clip_keys[clip_id] = f"{source.get('dataset', manifest_path.parent.name)}/{clip_id}"
         for clip_id, item in load_annotations(actions_path).items():
             if clip_id in annotations:
                 raise ValueError(f"Duplicate fall annotation: {clip_id}")
@@ -192,11 +216,22 @@ def main() -> int:
     except ImportError as error:
         raise RuntimeError("OpenCV must be installed in the server environment") from error
     print(f"[fail-detect] Loading production models for {len(clip_ids)} clips...", file=sys.stderr, flush=True)
-    analyzer = ServerFrameAnalyzer(ServerSettings.from_file(server_config_path).ml)
+    ml = ServerSettings.from_file(server_config_path).ml
+    table_sink = None
+    if not arguments.no_table_export:
+        from table_export import TrainingTableSink
+
+        keypoints = MEDIAPIPE_KEYPOINT_NAMES if ml.pose.provider == PoseProvider.MEDIAPIPE else COCO_KEYPOINT_NAMES
+        table_sink = TrainingTableSink(run_directory / "tables", keypoints, {
+            "person_provider": ml.person.provider.value, "person_weights_file": ml.person.weights.name,
+            "pose_provider": ml.pose.provider.value, "pose_weights_file": ml.pose.weights.name,
+            "timestamp_source": "frame_index_fps",
+        })
+    analyzer = ServerFrameAnalyzer(ml, trace_sink=table_sink) if table_sink else ServerFrameAnalyzer(ml)
     print_inference_runtime(analyzer)
     predictions_path = run_directory / "predictions.jsonl"
     clips: list[dict[str, Any]] = []
-    with predictions_path.open("w", encoding="utf-8", newline="\n") as sink:
+    with (table_sink or nullcontext(), predictions_path.open("w", encoding="utf-8", newline="\n") as sink):
         for clip_number, clip_id in enumerate(clip_ids, start=1):
             row = manifest[clip_id]
             ground_truth = annotations.get(clip_id, {"has_fall": False, "fall_start_frame": None, "touch_floor_frame": None})
@@ -230,6 +265,8 @@ def main() -> int:
                         source_video_offset_seconds=time_seconds,
                     )
                     frame_started = perf_counter()
+                    if table_sink is not None:
+                        table_sink.begin_frame(item, clip_keys[clip_id], frame_index, time_seconds)
                     analysis, detected = analyzer.analyze(item, jpeg.tobytes())
                     fall = analysis["fall"]
                     if detected:
@@ -275,6 +312,12 @@ def main() -> int:
         "max_detection_delay_frames": maximum_delay_frames, "clips": clips,
     }
     (run_directory / "run.json").write_text(json.dumps(run, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if table_sink is not None:
+        sys.path.insert(0, str(REPOSITORY_DIRECTORY / "tools"))
+        from dataset_validation import run_validation, validate_score
+
+        run_validation("score", run_directory / "tables" / "validation.json",
+                       lambda report: validate_score(run_directory, report))
     print(
         f"[fail-detect] Completed {len(clips)} clips in {perf_counter() - evaluation_started:.3f} s.",
         file=sys.stderr,

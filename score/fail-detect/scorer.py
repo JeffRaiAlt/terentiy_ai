@@ -69,26 +69,38 @@ def evaluate_clip(clip: dict[str, Any], max_delay_frames: int) -> dict[str, Any]
     }
 
 
+def report_value(value: Any) -> str:
+    if value is None or value == []:
+        return "—"
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    if isinstance(value, bool):
+        return "Да" if value else "Нет"
+    return str(value)
+
+
 def render_report(metrics: dict[str, Any]) -> str:
     overall = metrics["overall"]
     rows = "\n".join(
-        "<tr>" + "".join(f"<td>{html.escape(str(item.get(key, "—")))}</td>" for key in (
-            "clip_id", "outcome", "touch_floor_frame", "matched_alarm_frame", "delay_frames", "delay_seconds", "alarm_count", "event_fp_count"
+        "<tr>" + "".join(f"<td>{html.escape(report_value(item.get(key)))}</td>" for key in (
+            "clip_id", "has_fall", "outcome", "touch_floor_frame", "first_alarm_frame", "matched_alarm_frame", "delay_frames", "delay_seconds", "alarm_count", "event_fp_count", "false_positive_alarm_frames"
         )) + "</tr>"
         for item in metrics["per_clip"]
     )
     event_cards = "".join(
-        f"<div class='card'><span>{html.escape(key)}</span><b>{html.escape(str(value))}</b></div>"
+        f"<div class='card'><span>{html.escape(key)}</span><b>{html.escape(report_value(value))}</b></div>"
         for key, value in overall.items()
     )
     clip_cards = "".join(
-        f"<div class='card'><span>{html.escape(key)}</span><b>{html.escape(str(value))}</b></div>"
+        f"<div class='card'><span>{html.escape(key)}</span><b>{html.escape(report_value(value))}</b></div>"
         for key, value in metrics["clip_level"].items()
     )
     return f"""<!doctype html><html lang='ru'><meta charset='utf-8'><title>Fail detection metrics</title>
 <style>body{{font:14px system-ui;margin:28px;color:#172033}}.cards{{display:flex;gap:10px;flex-wrap:wrap}}.card{{padding:12px;border:1px solid #d8dee9;border-radius:8px;min-width:110px}}.card span{{display:block;color:#56657a}}.card b{{font-size:20px}}table{{border-collapse:collapse;margin-top:24px}}th,td{{border:1px solid #d8dee9;padding:7px 10px;text-align:left}}th{{background:#f3f6fa}}</style>
 <h1>Метрики детекции падения</h1><p>Событийная метрика: первая тревога в окне от касания пола до {metrics['max_detection_delay_frames']} исходных кадров после него — TP; каждая другая тревога — FP.</p>
-<h2>События</h2><div class='cards'>{event_cards}</div><h2>Ролики</h2><div class='cards'>{clip_cards}</div><table><thead><tr><th>Клип</th><th>Исход ролика</th><th>Касание, кадр</th><th>Засчитанная тревога</th><th>Задержка, кадры</th><th>Задержка, с</th><th>Всего тревог</th><th>FP-событий</th></tr></thead><tbody>{rows}</tbody></table></html>"""
+<p>Падение по разметке указывает, было ли в ролике истинное падение. TP — падение обнаружено в допустимом окне; FN — падение пропущено; FP — тревога на ролике без падения; TN — ролик без падения и без тревог. Даже у ролика с исходом TP или FN могут быть FP-события.</p>
+<p>Первая тревога — первое срабатывание независимо от его правильности. Засчитанная тревога — первая тревога в допустимом окне падения. Касание указывается только для размеченного падения, задержка — только для засчитанной тревоги. «—» означает, что значение отсутствует или неприменимо; в списке FP — что ложных тревог нет. Номера кадров исходного видео начинаются с нуля.</p>
+<h2>События</h2><div class='cards'>{event_cards}</div><h2>Ролики</h2><div class='cards'>{clip_cards}</div><table><thead><tr><th>Клип</th><th>Падение по разметке</th><th>Исход ролика</th><th>Касание, кадр</th><th>Первая тревога, кадр</th><th>Засчитанная тревога, кадр</th><th>Задержка, кадры</th><th>Задержка, с</th><th>Всего тревог</th><th>FP-событий</th><th>Ложные тревоги, кадры</th></tr></thead><tbody>{rows}</tbody></table></html>"""
 
 
 def main() -> int:

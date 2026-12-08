@@ -4,9 +4,13 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
+import numpy as np
+
+from terentiy_server.application.service_interfaces import MlWorkItem
 from terentiy_server.ml.analyzer import ServerFrameAnalyzer
-from terentiy_server.ml.providers import PersonCandidate
+from terentiy_server.ml.providers import PersonCandidate, PoseCandidate, ProviderKeypoint
 from terentiy_server.ml.rule_interfaces import Keypoint
 from terentiy_server.ml.tracking import TrackingRecovery
 
@@ -46,6 +50,38 @@ def frame(subject, seconds, poses, people=None):
 
 
 class TrackingRecoveryTests(unittest.TestCase):
+    def test_extraction_preserves_detector_order_and_assigns_tracks_without_pose(self):
+        subject = analyzer()
+        subject.config.pose.top_down_crop_margin_ratio = 0.0
+        subject.rules = SimpleNamespace(keypoint_span_initial_pixels=8, keypoint_span_tracked_pixels=4)
+        first_person = PersonCandidate((0, 0, 100, 200), 0.9)
+        second_person = PersonCandidate((100, 0, 200, 200), 0.8)
+        subject._person_model = Mock()
+        subject._person_model.detect.side_effect = [[first_person], [first_person, second_person]]
+        points = tuple(ProviderKeypoint(p.name, p.x, p.y, p.confidence) for p in torso(50, 30))
+        pose = PoseCandidate(None, 0.87654, points)
+        subject._pose_model = Mock()
+        subject._pose_model.detect.side_effect = [[pose], [], [], [], [pose], []]
+        subject._detect_fall = Mock(side_effect=AssertionError("Extraction must not evaluate fall rules"))
+        image = np.zeros((200, 200, 3), dtype=np.uint8)
+
+        first = subject.extract_frame(MlWorkItem("job-1", "frame-1", "agent", "camera", NOW, "", "", 1), image)
+        later = NOW + timedelta(seconds=0.3)
+        second = subject.extract_frame(MlWorkItem("job-2", "frame-2", "agent", "camera", later, "", "", 1), image)
+
+        self.assertEqual(later, second.timestamp)
+        self.assertEqual([first_person, second_person], [row.detection for row in second.people])
+        retained, created = second.people
+        self.assertEqual(first.people[0].track.track_id, retained.track.track_id)
+        self.assertEqual("iou", retained.track.method)
+        self.assertAlmostEqual(0.3, retained.track.seconds_since_previous_pose)
+        self.assertEqual((), retained.keypoints)
+        self.assertIsNone(retained.pose_confidence)
+        self.assertEqual(0.87654, created.pose_confidence)
+        self.assertEqual(0, created.pose_crop_rotation_deg)
+        self.assertEqual(150 - 15, created.keypoints[0].x)
+        self.assertEqual([created.track.track_id], [pose.track_id for pose in second.tracked_poses])
+
     def test_saved_fall_transitions_recover_same_person_among_other_detections(self):
         cases = json.loads((Path(__file__).parent / "fixtures/tracking-fall-transitions.json").read_text(encoding="utf-8"))
         for case in cases:

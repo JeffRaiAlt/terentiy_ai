@@ -97,12 +97,15 @@ def load_clip_ids(path: Path) -> list[str]:
 
 
 def load_manifest(path: Path) -> dict[str, dict[str, str]]:
-    with path.open("r", encoding="utf-8", newline="") as stream:
+    with path.open("r", encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    required = {"clip_id", "video_file", "fps", "n_frames", *SCENARIO_VALUES}
+    # pose and room belong to the legacy schema; current CVAT manifests omit them.
+    required = {"clip_id", "video_file", "fps", "n_frames", *(set(SCENARIO_VALUES) - {"pose", "room"})}
     if not rows or not rows[0] or not required.issubset(rows[0]):
         raise ValueError(f"Manifest must have UTF-8 header: {','.join(sorted(required))}")
     for row in rows:
+        for field in ("pose", "room"):
+            row.setdefault(field, "")
         try:
             if float(row["fps"]) <= 0 or int(row["n_frames"]) <= 0:
                 raise ValueError
