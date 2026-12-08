@@ -19,6 +19,7 @@ from terentiy_server.application.agents import SqlAlchemyAgentService
 from terentiy_server.application.identity import SqlAlchemyIdentityService
 from terentiy_server.application.mobile import SqlAlchemyMobileService
 from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
+from terentiy_server.application.zone_view import ZoneViewTracker
 from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
 from terentiy_server.application.monitoring import ZoneMonitoringProcessor
 from terentiy_server.application.notifications import MobileNotificationService
@@ -581,6 +582,33 @@ class ApiFlowTests(unittest.TestCase):
         self.assertEqual(200, response.status_code, response.text)
         self.assertEqual("draft", response.json()["state"])
         self._assert_binding_expired("camera_unavailable")
+
+    def test_binding_does_not_report_view_change_for_a_stale_frame(self) -> None:
+        self._start_test_binding()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.agents.storage, config)
+        self.jobs.monitoring = ZoneMonitoringProcessor(config, tracker)
+        delayed = datetime.now(timezone.utc) + timedelta(seconds=config.observation_timeout_seconds + 5)
+        with patch("terentiy_server.application.monitoring.utc_now", return_value=delayed):
+            self._analyze_binding_frame({})
+
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self._assert_binding_expired("camera_unavailable")
+
+    def test_binding_reports_view_change_when_a_fresh_frame_cannot_be_aligned(self) -> None:
+        self._start_test_binding()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.agents.storage, config)
+        self.jobs.monitoring = ZoneMonitoringProcessor(config, tracker)
+        with patch.object(tracker, "_features", return_value=None):
+            self._analyze_binding_frame({})
+
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self._assert_binding_expired("camera_view_changed")
 
     def test_worker_expires_binding_and_restores_zone_without_mobile_requests(self) -> None:
         self._start_test_binding()

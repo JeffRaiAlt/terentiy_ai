@@ -25,6 +25,7 @@ from terentiy_server.application.identity import SqlAlchemyIdentityService
 from terentiy_server.application.mobile import SqlAlchemyMobileService
 from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
 from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
+from terentiy_server.application.zone_view import ZoneViewTracker
 from terentiy_server.application.monitoring import DetectionLossWatchdog, ZoneMonitoringProcessor
 from terentiy_server.application.notifications import MobileNotificationService
 from terentiy_server.application.frame_cleanup import FrameCleanupService
@@ -80,7 +81,7 @@ def build_worker_components(config_path: str | Path, worker_id: str) -> tuple[Se
     упорядоченного потока кадров агента от остальных worker-процессов.
     """
     settings, engine, sessions, storage = _build_infrastructure(config_path, "WORKER")
-    return settings, engine, SqlAlchemyMlQueueService(lambda: SqlAlchemyUnitOfWork(sessions), storage, settings.worker, settings.clips, worker_id, SqlAlchemyZoneFrameService(settings.zones), ZoneMonitoringProcessor(settings.monitoring))
+    return settings, engine, SqlAlchemyMlQueueService(lambda: SqlAlchemyUnitOfWork(sessions), storage, settings.worker, settings.clips, worker_id, SqlAlchemyZoneFrameService(settings.zones), ZoneMonitoringProcessor(settings.monitoring, ZoneViewTracker(storage, settings.monitoring)))
 
 
 def create_app(config_path: str | Path | None = None) -> FastAPI:

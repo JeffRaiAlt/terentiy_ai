@@ -10,7 +10,7 @@ class InvalidZone(ValueError):
     pass
 
 
-def parse_polygon(value: object) -> list[list[float]]:
+def parse_polygon(value: object, *, minimum_area: float = 0.005) -> list[list[float]]:
     if not isinstance(value, list) or not 3 <= len(value) <= 12: raise InvalidZone("polygon must contain from 3 to 12 points")
     polygon: list[list[float]] = []
     for point in value:
@@ -20,7 +20,8 @@ def parse_polygon(value: object) -> list[list[float]]:
         polygon.append([x, y])
     if len({(x, y) for x, y in polygon}) != len(polygon): raise InvalidZone("polygon points must be distinct")
     area = abs(sum(polygon[index][0] * polygon[(index + 1) % len(polygon)][1] - polygon[(index + 1) % len(polygon)][0] * polygon[index][1] for index in range(len(polygon)))) / 2
-    if area < 0.005: raise InvalidZone("polygon area must be at least 0.5 percent of the frame")
+    if area < minimum_area:
+        raise InvalidZone(f"polygon area must be at least {minimum_area * 100:g} percent of the frame")
     for first in range(len(polygon)):
         for second in range(first + 1, len(polygon)):
             if (first + 1) % len(polygon) in (second, (second + 1) % len(polygon)) or (second + 1) % len(polygon) == first: continue
