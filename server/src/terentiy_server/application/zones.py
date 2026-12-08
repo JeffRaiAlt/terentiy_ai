@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from terentiy_server.application.common import ServiceError, as_utc, parse_uuid, utc_iso, utc_now
 from terentiy_server.application.repositories import BindingRecord, BindingSessionRecord, FrameRecord, ZoneRecord, ZoneRepository, ZoneRuleRecord
+from terentiy_server.application.zone_view import REDRAW, zone_view_status
 from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
 from terentiy_server.config.settings import HttpConfig, ZoneBindingConfig
 from terentiy_server.domain.zones import InvalidZone, contains, parse_polygon, support_points
@@ -98,6 +99,8 @@ def _rule_json(rule: ZoneRuleRecord) -> dict[str, Any]:
 def _failure(item: BindingSessionRecord) -> tuple[str, str]:
     if not item.saw_frame:
         return "camera_unavailable", "No fresh analyzed frame arrived before the binding session expired"
+    if (item.last_observation or {}).get("view_unavailable"):
+        return "camera_view_changed", "Zone could not be located in the current camera view"
     if not item.saw_person:
         return "no_person_detected", "No person was detected in fresh camera frames"
     if not item.saw_support_point:
@@ -139,7 +142,10 @@ class SqlAlchemyZoneFrameService:
     def __init__(self, config: ZoneBindingConfig) -> None:
         self.config = config
 
-    def process(self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository) -> None:
+    def process(
+        self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository,
+        projections: dict[str, list[list[float]]],
+    ) -> None:
         now = utc_now()
         for item in zones.active_binding_sessions(frame.agent_id, frame.camera_id):
             zone = zones.zone(item.zone_id)
@@ -157,16 +163,26 @@ class SqlAlchemyZoneFrameService:
                 if zone is not None:
                     _refresh_binding_state(zones, zone, now)
                 continue
+            polygon = projections.get(zone.id)
+            if polygon is None:
+                zones.save_binding_session(replace(
+                    item, saw_frame=True, last_frame_captured_at=frame.captured_at,
+                    accepted_observations=0, last_observation={"view_unavailable": True},
+                ))
+                continue
             item = replace(item, saw_frame=True, last_frame_captured_at=frame.captured_at)
             saw_person, candidates = support_points(analysis, frame.width, frame.height)
             item = replace(item, saw_person=item.saw_person or saw_person)
             if not candidates:
+                observation = item.last_observation
+                if observation and observation.get("view_unavailable"):
+                    item = replace(item, last_observation=None)
                 zones.save_binding_session(replace(item, state="waiting_for_person"))
                 continue
-            observed = [(point, quality, contains(point, zone.polygon)) for point, quality in candidates]
+            observed = [(point, quality, contains(point, polygon)) for point, quality in candidates]
             point, quality, inside = next((value for value in observed if value[1] == "full" and value[2]), observed[0])
             accepted = item.accepted_observations + int(quality == "full" and inside)
-            item = replace(item, state="collecting", saw_support_point=True, accepted_observations=accepted, last_observation={"captured_at": utc_iso(frame.captured_at), "frame_id": frame.id, "media_id": frame.media_id, "point": point, "quality": quality, "in_zone": inside})
+            item = replace(item, state="collecting", saw_support_point=True, accepted_observations=accepted, last_observation={"captured_at": utc_iso(frame.captured_at), "frame_id": frame.id, "media_id": frame.media_id, "point": point, "quality": quality, "in_zone": inside, "polygon": polygon})
             if accepted < item.required_observations:
                 zones.save_binding_session(item)
                 continue
@@ -207,24 +223,34 @@ class SqlAlchemyZoneService:
         return frame
 
     @staticmethod
-    def _zone_json(zones: ZoneRepository, zone: ZoneRecord) -> dict[str, Any]:
-        return {"zone_id": zone.id, "agent_id": zone.agent_id, "camera_id": zone.camera_id, "name": zone.name, "polygon": zone.polygon, "reference_frame_id": zone.reference_frame_id, "reference_media_id": zone.reference_media_id, "state": zone.state, "version": zone.version, "revision": zone.revision, "enabled": zone.enabled, "enabled_at": utc_iso(zone.enabled_at) if zone.enabled_at else None, "rules": [_rule_json(rule) for rule in zones.zone_rules(zone.id)], "created_at": utc_iso(zone.created_at), "updated_at": utc_iso(zone.updated_at)}
+    def _zone_json(
+        uow: ServerUnitOfWork, zone: ZoneRecord, view: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if view is None:
+            view = uow.monitoring.camera_state(zone.agent_id).get("zone_view", {})
+        return {"zone_id": zone.id, "agent_id": zone.agent_id, "camera_id": zone.camera_id, "name": zone.name, "polygon": zone.polygon, "reference_frame_id": zone.reference_frame_id, "reference_media_id": zone.reference_media_id, "state": zone.state, "version": zone.version, "revision": zone.revision, "enabled": zone.enabled, "enabled_at": utc_iso(zone.enabled_at) if zone.enabled_at else None, "rules": [_rule_json(rule) for rule in uow.zones.zone_rules(zone.id)], "view_status": zone_view_status(view, zone), "created_at": utc_iso(zone.created_at), "updated_at": utc_iso(zone.updated_at)}
 
-    @staticmethod
-    def _session_json(zones: ZoneRepository, item: BindingSessionRecord) -> dict[str, Any]:
+    def _session_json(self, zones: ZoneRepository, item: BindingSessionRecord) -> dict[str, Any]:
         binding = zones.binding(item.binding_id) if item.binding_id else None
-        return {"binding_session_id": item.id, "zone_id": item.zone_id, "zone_version": item.zone_version, "state": item.state, "started_at": utc_iso(item.started_at), "expires_at": utc_iso(item.expires_at), "progress": {"accepted_observations": item.accepted_observations, "required_observations": item.required_observations, "last_observation": item.last_observation}, "binding": None if binding is None else {"binding_id": binding.id, "zone_id": binding.zone_id, "zone_version": binding.zone_version, "bound_at": utc_iso(binding.bound_at), "validated_frame_id": binding.validated_frame_id, "accepted_observations": binding.accepted_observations, "evaluator_version": binding.evaluator_version}, "failure": None if item.failure_code is None else {"code": item.failure_code, "message": item.failure_message}}
+        observation = item.last_observation
+        if observation and observation.get("view_unavailable"):
+            observation = None
+        return {"binding_session_id": item.id, "recommended_stand_seconds": self.config.recommended_stand_seconds, "zone_id": item.zone_id, "zone_version": item.zone_version, "state": item.state, "started_at": utc_iso(item.started_at), "expires_at": utc_iso(item.expires_at), "progress": {"accepted_observations": item.accepted_observations, "required_observations": item.required_observations, "last_observation": observation}, "binding": None if binding is None else {"binding_id": binding.id, "zone_id": binding.zone_id, "zone_version": binding.zone_version, "bound_at": utc_iso(binding.bound_at), "validated_frame_id": binding.validated_frame_id, "accepted_observations": binding.accepted_observations, "evaluator_version": binding.evaluator_version}, "failure": None if item.failure_code is None else {"code": item.failure_code, "message": item.failure_message}}
 
     def list_zones(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, list[dict[str, Any]]]:
         with self.uows() as uow:
             self._camera(uow, mobile_id, agent_id, camera_id)
             uow.monitoring.lock_camera(agent_id)
             now = utc_now()
-            return {"items": [self._zone_json(uow.zones, _refresh_binding_state(uow.zones, zone, now)) for zone in uow.zones.camera_zones(agent_id, camera_id)]}
+            view = uow.monitoring.camera_state(agent_id).get("zone_view", {})
+            return {"items": [
+                self._zone_json(uow, _refresh_binding_state(uow.zones, zone, now), view)
+                for zone in uow.zones.camera_zones(agent_id, camera_id)
+            ]}
 
     def get_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str) -> dict[str, Any]:
         with self.uows() as uow:
-            return self._zone_json(uow.zones, self._zone(uow, mobile_id, agent_id, camera_id, zone_id))
+            return self._zone_json(uow, self._zone(uow, mobile_id, agent_id, camera_id, zone_id))
 
     def create_zone(self, mobile_id: str, agent_id: str, camera_id: str, body: dict[str, Any]) -> dict[str, Any]:
         _optional_fields(body, {"name", "polygon", "reference_frame_id"}, {"rules"})
@@ -244,7 +270,7 @@ class SqlAlchemyZoneService:
             zone = ZoneRecord(zone_id, agent_id, camera_id, name, polygon, frame.id, frame.media_id, "draft", 1, now, now)
             uow.zones.save_zone(zone)
             uow.zones.replace_zone_rules(zone.id, rules)
-            return self._zone_json(uow.zones, zone)
+            return self._zone_json(uow, zone)
 
     def update_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Полная перерисовка (PUT), выключающая наблюдение и сбрасывающая привязку."""
@@ -266,7 +292,7 @@ class SqlAlchemyZoneService:
             uow.zones.delete_zone_binding(zone.id)
             zone = replace(zone, name=name, polygon=polygon, reference_frame_id=frame.id, reference_media_id=frame.media_id, version=zone.version + 1, revision=zone.revision + 1, state="draft", enabled=False, enabled_at=None, updated_at=utc_now())
             uow.zones.save_zone(zone)
-            return self._zone_json(uow.zones, zone)
+            return self._zone_json(uow, zone)
 
     def patch_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Частичная правка зоны с проверкой ``revision``.
@@ -294,7 +320,7 @@ class SqlAlchemyZoneService:
             if zone.revision != body["revision"]:
                 raise ServiceError(409, "zone_revision_conflict", "Zone was changed since it was read")
             if set(body) == {"revision"}:
-                return self._zone_json(uow.zones, zone)
+                return self._zone_json(uow, zone)
             now = utc_now()
             if redraw:
                 if uow.zones.zone_active_binding_sessions(zone.id):
@@ -313,7 +339,7 @@ class SqlAlchemyZoneService:
                 updated_at=now,
             )
             uow.zones.save_zone(zone)
-            return self._zone_json(uow.zones, zone)
+            return self._zone_json(uow, zone)
 
     def enable_monitoring(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
         _optional_fields(body, {"revision"}, {"rules"})
@@ -324,6 +350,9 @@ class SqlAlchemyZoneService:
                 raise ServiceError(409, "zone_revision_conflict", "Zone was changed since it was read")
             if zone.state != "bound":
                 raise ServiceError(409, "zone_not_bound", "Bind the zone before enabling monitoring")
+            view = uow.monitoring.camera_state(agent_id).get("zone_view", {})
+            if zone_view_status(view, zone) == REDRAW:
+                raise ServiceError(409, "camera_view_changed", "Redraw the zone on the current camera view")
             if zone.enabled:
                 raise ServiceError(409, "zone_monitoring_enabled", "Zone monitoring is already enabled")
             rules = _rules(body.get("rules", DEFAULT_RULES), zone.id, uow.zones.zone_rules(zone.id))
@@ -333,7 +362,7 @@ class SqlAlchemyZoneService:
             zone = replace(zone, enabled=True, enabled_at=now, revision=zone.revision + 1, updated_at=now)
             uow.zones.save_zone(zone)
             uow.zones.replace_zone_rules(zone.id, rules)
-            return self._zone_json(uow.zones, zone)
+            return self._zone_json(uow, zone)
 
     def disable_monitoring(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str, body: dict[str, Any]) -> dict[str, Any]:
         _fields(body, {"revision"})
@@ -345,7 +374,7 @@ class SqlAlchemyZoneService:
             if zone.enabled:
                 zone = replace(zone, enabled=False, enabled_at=None, revision=zone.revision + 1, updated_at=utc_now())
                 uow.zones.save_zone(zone)
-            return self._zone_json(uow.zones, zone)
+            return self._zone_json(uow, zone)
 
     def delete_zone(self, mobile_id: str, agent_id: str, camera_id: str, zone_id: str) -> None:
         with self.uows() as uow:

@@ -210,6 +210,7 @@ class ZoneBindingConfig:
     required_observations: int
     session_timeout_seconds: float
     evaluator_version: str
+    recommended_stand_seconds: int = 10
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,11 @@ class MonitoringConfig:
     detection_loss_timeout_seconds: int = 20
     zone_boundary_margin_percent: float = 3.0
     observation_timeout_seconds: float = 30.0
+    zone_exit_confirmation_frames: int = 2
+    zone_alert_cooldown_seconds: int = 60
+    zone_view_search_radius_percent: float = 15.0
+    zone_view_confirmation_frames: int = 3
+    zone_view_unavailable_timeout_seconds: float = 20.0
 
     def __post_init__(self) -> None:
         if type(self.detection_loss_timeout_seconds) is not int or self.detection_loss_timeout_seconds <= 0:
@@ -225,6 +231,19 @@ class MonitoringConfig:
             raise ValueError("monitoring.zone_boundary_margin_percent must be between 0 and 100")
         if type(self.observation_timeout_seconds) not in (int, float) or not math.isfinite(self.observation_timeout_seconds) or self.observation_timeout_seconds <= 0:
             raise ValueError("monitoring.observation_timeout_seconds must be positive and finite")
+
+        if type(self.zone_exit_confirmation_frames) is not int or self.zone_exit_confirmation_frames <= 0:
+            raise ValueError("monitoring.zone_exit_confirmation_frames must be a positive integer")
+        if type(self.zone_alert_cooldown_seconds) is not int or self.zone_alert_cooldown_seconds < 0:
+            raise ValueError("monitoring.zone_alert_cooldown_seconds must be a non-negative integer")
+        if type(self.zone_view_search_radius_percent) not in (int, float) or not 0 < self.zone_view_search_radius_percent <= 25:
+            raise ValueError("monitoring.zone_view_search_radius_percent must be greater than 0 and at most 25")
+        if type(self.zone_view_confirmation_frames) is not int or self.zone_view_confirmation_frames < 2:
+            raise ValueError("monitoring.zone_view_confirmation_frames must be at least 2")
+        timeout = self.zone_view_unavailable_timeout_seconds
+        if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("monitoring.zone_view_unavailable_timeout_seconds must be positive and finite")
+
 
 
 @dataclass(frozen=True)
@@ -297,6 +316,10 @@ class ServerSettings:
         zones = data.get("zones", {})
         if not isinstance(zones, dict):
             raise ValueError("[zones] must be a table in server configuration")
+
+        stand_seconds = zones.get("recommended_stand_seconds", ZoneBindingConfig.recommended_stand_seconds)
+        if type(stand_seconds) is not int or stand_seconds <= 0:
+            raise ValueError("zones.recommended_stand_seconds must be a positive integer")
 
         level = str(logging.get("level", "INFO")).upper()
         # ``file_path`` was the original shared destination.  Retain it for
@@ -414,6 +437,7 @@ class ServerSettings:
                 required_observations=int(_positive(int(zones.get("required_observations", 6)), "zones.required_observations")),
                 session_timeout_seconds=float(_positive(float(zones.get("session_timeout_seconds", 60)), "zones.session_timeout_seconds")),
                 evaluator_version=str(zones.get("evaluator_version", "zone-evaluator-v1")).strip(),
+                recommended_stand_seconds=stand_seconds,
             ),
         )
         # Проверки диапазонов оставлены после сборки: сообщения об ошибке называют

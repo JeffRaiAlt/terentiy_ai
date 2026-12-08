@@ -23,3 +23,6 @@ confidence_threshold = 0.25
 iou_threshold = 0.45
 # Размер входа модели в пикселях.
 image_size = 704
+
+[zones]
+recommended_stand_seconds = 10

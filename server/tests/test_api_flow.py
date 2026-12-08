@@ -19,6 +19,7 @@ from terentiy_server.application.agents import SqlAlchemyAgentService
 from terentiy_server.application.identity import SqlAlchemyIdentityService
 from terentiy_server.application.mobile import SqlAlchemyMobileService
 from terentiy_server.application.ml_queue import SqlAlchemyMlQueueService
+from terentiy_server.application.zone_view import ZoneViewTracker
 from terentiy_server.application.zones import SqlAlchemyZoneFrameService, SqlAlchemyZoneService
 from terentiy_server.application.monitoring import ZoneMonitoringProcessor
 from terentiy_server.application.notifications import MobileNotificationService
@@ -64,9 +65,9 @@ class ApiFlowTests(unittest.TestCase):
         )
         self.agents = SqlAlchemyAgentService(uows, storage, http)
         self.mobile = SqlAlchemyMobileService(uows, storage, http)
-        self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1")
+        self.zone_config = ZoneBindingConfig(10, 2, 60, "zone-evaluator-v1", recommended_stand_seconds=3)
         self.zones = SqlAlchemyZoneService(uows, self.zone_config, http)
-        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig()))
+        self.jobs = SqlAlchemyMlQueueService(uows, storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "test-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0)))
         self.engine = engine
         self.client = TestClient(create_http_app(self.identity, self.agents, self.mobile, self.zones, lambda: True, MobileNotificationService(uows)))
 
@@ -219,7 +220,7 @@ class ApiFlowTests(unittest.TestCase):
             self.assertEqual(202, response.status_code, response.text)
 
         other_worker = SqlAlchemyMlQueueService(
-            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig())
+            lambda: SqlAlchemyUnitOfWork(self.sessions), self.agents.storage, WorkerConfig(0.01, 3, 300), ClipCommandConfig(15, 15), "other-worker", SqlAlchemyZoneFrameService(self.zone_config), ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         )
         first = self.jobs.claim_next()
         self.assertIsNotNone(first)
@@ -528,6 +529,7 @@ class ApiFlowTests(unittest.TestCase):
         started = self.client.post(f"{self.binding_zone_url}/binding-sessions", headers=self.binding_headers, json={"zone_version": 1})
         self.assertEqual(201, started.status_code, started.text)
         self.binding_session = started.json()
+        self.assertEqual(3, self.binding_session["recommended_stand_seconds"])
         self.binding_started_at = datetime.fromisoformat(self.binding_session["started_at"].replace("Z", "+00:00"))
 
     def _analyze_binding_frame(self, analysis: dict[str, object]) -> str:
@@ -580,6 +582,33 @@ class ApiFlowTests(unittest.TestCase):
         self.assertEqual(200, response.status_code, response.text)
         self.assertEqual("draft", response.json()["state"])
         self._assert_binding_expired("camera_unavailable")
+
+    def test_binding_does_not_report_view_change_for_a_stale_frame(self) -> None:
+        self._start_test_binding()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.agents.storage, config)
+        self.jobs.monitoring = ZoneMonitoringProcessor(config, tracker)
+        delayed = datetime.now(timezone.utc) + timedelta(seconds=config.observation_timeout_seconds + 5)
+        with patch("terentiy_server.application.monitoring.utc_now", return_value=delayed):
+            self._analyze_binding_frame({})
+
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self._assert_binding_expired("camera_unavailable")
+
+    def test_binding_reports_view_change_when_a_fresh_frame_cannot_be_aligned(self) -> None:
+        self._start_test_binding()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.agents.storage, config)
+        self.jobs.monitoring = ZoneMonitoringProcessor(config, tracker)
+        with patch.object(tracker, "_features", return_value=None):
+            self._analyze_binding_frame({})
+
+        with patch("terentiy_server.application.zones.utc_now", return_value=self.binding_started_at + timedelta(seconds=65)):
+            response = self.client.get(self.binding_zone_url, headers=self.binding_headers)
+        self.assertEqual(200, response.status_code, response.text)
+        self._assert_binding_expired("camera_view_changed")
 
     def test_worker_expires_binding_and_restores_zone_without_mobile_requests(self) -> None:
         self._start_test_binding()

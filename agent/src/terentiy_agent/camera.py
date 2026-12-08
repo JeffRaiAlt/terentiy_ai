@@ -73,14 +73,14 @@ class RtspCameraSource:
         except ImportError as error:
             raise CameraError("opencv-python-headless is required for RTSP capture") from error
         self._cv2 = cv2
-        capture = cv2.VideoCapture(self._config.rtsp_url)
+        capture = cv2.VideoCapture(
+            self._config.rtsp_url,
+            cv2.CAP_FFMPEG,
+            [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self._config.open_timeout_ms,
+             cv2.CAP_PROP_READ_TIMEOUT_MSEC, self._config.read_timeout_ms],
+        )
         try:
-            if hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC"):
-                capture.set(cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, self._config.open_timeout_ms)
-            if hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC"):
-                capture.set(cv2.CAP_PROP_READ_TIMEOUT_MSEC, self._config.read_timeout_ms)
             if not capture.isOpened():
-                capture.release()
                 raise CameraError("Unable to open configured RTSP source")
             with self._lock:
                 self._capture = capture
@@ -135,10 +135,11 @@ class RtspCameraSource:
         with self._lock:
             capture = self._capture
             reader = self._reader_thread
+        # FFmpeg must finish its bounded read before its decoder is released.
+        if reader is not None and reader is not threading.current_thread():
+            reader.join()
         if capture is not None:
             capture.release()
-        if reader is not None and reader is not threading.current_thread():
-            reader.join(timeout=max(self._config.read_timeout_ms / 1000, 0.1) + 0.5)
         with self._lock:
             self._capture = None
             self._reader_thread = None

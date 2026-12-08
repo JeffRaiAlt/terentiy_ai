@@ -6,6 +6,7 @@ from typing import Any
 
 from terentiy_server.application.common import ServiceError, as_utc, utc_iso, utc_now
 from terentiy_server.application.service_interfaces import MediaService
+from terentiy_server.application.zone_view import READY, zone_view_record
 from terentiy_server.application.unit_of_work import ServerUnitOfWork, UnitOfWorkFactory
 from terentiy_server.config.settings import HttpConfig
 
@@ -39,10 +40,41 @@ class SqlAlchemyMobileService:
             if asset is None or uow.agents.agent(asset.agent_id) is None or uow.agents.agent(asset.agent_id).household_id != self._household(uow, mobile_id): raise ServiceError(404, "media_not_found", "Media was not found")
             try: return self.storage.read(asset.storage_key), asset.content_type
             except FileNotFoundError as error: raise ServiceError(404, "media_not_found", "Media file is unavailable") from error
-    def current_frame(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, Any]:
+    def current_frame(self, mobile_id: str, agent_id: str, camera_id: str, *, latest: bool = False) -> dict[str, Any]:
         with self.uows() as uow:
             agent = uow.agents.agent(agent_id)
             if agent is None or agent.household_id != self._household(uow, mobile_id) or agent.camera_id != camera_id: raise ServiceError(404, "agent_not_found", "Agent or camera was not found")
             frame = uow.frames.latest_frame(agent_id, camera_id)
-            if frame is None or utc_now() - as_utc(frame.received_at) > timedelta(seconds=self.http.agent_offline_after_seconds): raise ServiceError(404, "camera_unavailable", "No recent frame from this camera")
-            return {"frame_id": frame.id, "media_id": frame.media_id, "captured_at": utc_iso(frame.captured_at), "width": frame.width, "height": frame.height}
+            now = utc_now()
+            timeout = timedelta(seconds=self.http.agent_offline_after_seconds)
+            if frame is None or now - as_utc(frame.received_at) > timeout:
+                raise ServiceError(404, "camera_unavailable", "No recent frame from this camera")
+
+            zones = uow.zones.camera_zones(agent_id, camera_id)
+            view = uow.monitoring.camera_state(agent_id).get("zone_view", {}) if zones else {}
+            aligned_id = view.get("frame_id")
+            if not latest and aligned_id and aligned_id != frame.id:
+                aligned = uow.frames.frame(aligned_id)
+                if aligned is not None and aligned.agent_id == agent_id and aligned.camera_id == camera_id and now - as_utc(aligned.received_at) <= timeout:
+                    frame = aligned
+
+            result = {
+                "frame_id": frame.id, "media_id": frame.media_id, "captured_at": utc_iso(frame.captured_at),
+                "width": frame.width, "height": frame.height,
+            }
+            if not zones:
+                return result
+
+            projections = {}
+            statuses = {}
+            for zone in zones:
+                record = zone_view_record(view, zone)
+                status = record.get("status", READY)
+                statuses[zone.id] = {"version": zone.version, "status": status}
+                if status != READY:
+                    continue
+                if zone.reference_frame_id == frame.id:
+                    projections[zone.id] = {"version": zone.version, "polygon": zone.polygon}
+                elif aligned_id == frame.id and record.get("polygon") is not None:
+                    projections[zone.id] = {"version": zone.version, "polygon": record["polygon"]}
+            return {**result, "zone_projections": projections, "zone_view_statuses": statuses}

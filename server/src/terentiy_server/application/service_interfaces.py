@@ -57,7 +57,7 @@ class MobileService(Protocol):
     def list_agents(self, mobile_id: str) -> dict[str, list[dict[str, Any]]]: ...
     def list_fall_events(self, mobile_id: str, agent_id: str | None = None) -> dict[str, list[dict[str, Any]]]: ...
     def read_media(self, mobile_id: str, media_id: str) -> tuple[bytes, str]: ...
-    def current_frame(self, mobile_id: str, agent_id: str, camera_id: str) -> dict[str, Any]: ...
+    def current_frame(self, mobile_id: str, agent_id: str, camera_id: str, *, latest: bool = False) -> dict[str, Any]: ...
 
 
 class NotificationService(Protocol):
@@ -84,11 +84,18 @@ class ZoneService(Protocol):
 
 
 class ZoneFrameService(Protocol):
-    def process(self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository) -> None: ...
+    def process(
+        self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository,
+        projections: dict[str, list[list[float]]],
+    ) -> None: ...
 
 
 class FrameMonitoringService(Protocol):
-    def process(self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork) -> None: ...
+    """Return no result for skipped frames and a projection map for usable frames."""
+
+    def process(
+        self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork,
+    ) -> dict[str, list[list[float]]] | None: ...
 
 
 class MlQueueService(Protocol):

@@ -11,6 +11,7 @@ from terentiy_server.application.common import ServiceError
 from terentiy_server.app import _watch_cameras
 from terentiy_server.application.monitoring import DetectionLossWatchdog, ZoneMonitoringProcessor
 from terentiy_server.application.notifications import MobileNotificationService
+from terentiy_server.application.zone_view import ZoneViewTracker
 from terentiy_server.application.worker import MlWorkerService
 from terentiy_server.application.repositories import HouseholdRecord, MobileRecord
 from terentiy_server.config.settings import MonitoringConfig
@@ -27,7 +28,7 @@ POSE = {"people": [{"bbox_xyxy": [35, 20, 65, 85]}], "poses": [{"bbox_xyxy": [35
 class ZoneEvaluatorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2026, 11, 6, 12, tzinfo=timezone.utc)
-        self.evaluator = ZoneEvaluator(BoundaryPolicy(3))
+        self.evaluator = ZoneEvaluator(BoundaryPolicy(3), exit_confirmation_frames=2)
         self.state = {}
 
     def observe(self, seconds: float, rules: list[RuleSpec], x: float | None = 0.5, reliable: bool = True) -> list[str]:
@@ -41,17 +42,19 @@ class ZoneEvaluatorTests(unittest.TestCase):
         self.assertEqual(["a", "b"], self.observe(10, rules))
         self.assertEqual([], self.observe(20, rules))
         self.assertEqual([], self.observe(21, rules, None))
-        self.assertEqual([], self.observe(22, rules))
-        self.assertEqual(["a", "b"], self.observe(32, rules))
+        self.assertEqual([], self.observe(22, rules, None))
+        self.assertEqual([], self.observe(23, rules))
+        self.assertEqual(["a", "b"], self.observe(33, rules))
 
     def test_boundary_margin_is_relative_to_zone_and_immediate_entry(self) -> None:
         rules = [RuleSpec("enter", "enter", 0), RuleSpec("exit", "exit", 0)]
         self.assertEqual(["enter"], self.observe(0, rules))
         self.assertEqual([], self.observe(1, rules, 0.805))
         self.assertEqual([], self.observe(2, rules, 0.799))
-        self.assertEqual(["exit"], self.observe(3, rules, 0.82))
-        self.assertEqual([], self.observe(4, rules, 0.805))
-        self.assertEqual(["enter"], self.observe(5, rules))
+        self.assertEqual([], self.observe(3, rules, 0.82))
+        self.assertEqual(["exit"], self.observe(4, rules, 0.82))
+        self.assertEqual([], self.observe(5, rules, 0.805))
+        self.assertEqual(["enter"], self.observe(6, rules))
 
     def test_empty_frame_is_exit_but_unknown_resets_dwell(self) -> None:
         rules = [RuleSpec("exit", "exit", 5)]
@@ -60,7 +63,9 @@ class ZoneEvaluatorTests(unittest.TestCase):
         self.observe(2, rules, None)
         self.assertEqual([], self.observe(6, rules, reliable=False))
         self.assertEqual([], self.observe(7, rules, None))
-        self.assertEqual(["exit"], self.observe(12, rules, None))
+        self.assertEqual([], self.observe(8, rules, None))
+        self.assertEqual([], self.observe(12, rules, None))
+        self.assertEqual(["exit"], self.observe(13, rules, None))
 
     def test_schedule_expiration_and_next_day_reset_dwell(self) -> None:
         rules = [RuleSpec("a", "enter", 10, "12:00", "12:01", "UTC")]
@@ -139,6 +144,161 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.notifications.acknowledge("second", event["event_id"])
         self.assertEqual([], self.notifications.pending("second")["items"])
 
+    def test_camera_shift_pauses_zone_and_delivers_one_notification(self) -> None:
+        self.enable()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.flow.agents.storage, config)
+        self.processor = ZoneMonitoringProcessor(config, tracker)
+
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(None, True)):
+            self.observe(1, POSE)
+            self.observe(2, POSE)
+            self.assertEqual([], self.events())
+            self.observe(3, POSE)
+            self.observe(4, POSE)
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(POLYGON, False)):
+            self.observe(5, POSE)
+            self.observe(6, POSE)
+            self.observe(7, POSE)
+
+        events = self.events()
+        self.assertEqual(["camera_shifted"], [event["type"] for event in events])
+        self.assertEqual([self.flow.binding_zone["zone_id"]], events[0]["zone_ids"])
+        zones = self.flow.client.get(self.flow.binding_zones_url, headers=self.flow.binding_headers).json()["items"]
+        self.assertEqual("redraw", zones[0]["view_status"])
+        self.assertEqual(POLYGON, zones[0]["polygon"])
+        self.assertEqual(1, zones[0]["version"])
+
+    def test_unreliable_view_warns_even_when_person_remains_and_recovers(self) -> None:
+        self.enable()
+        config = MonitoringConfig(zone_view_unavailable_timeout_seconds=6)
+        tracker = ZoneViewTracker(self.flow.agents.storage, config)
+        self.processor = ZoneMonitoringProcessor(config, tracker)
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(None, False)):
+            self.observe(1, POSE)
+            self.observe(6, POSE)
+            self.assertEqual([], self.events())
+            self.observe(7, POSE)
+            self.observe(9, POSE)
+        self.assertEqual(["camera_view_unavailable"], [event["type"] for event in self.events()])
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(POLYGON, False)):
+            self.observe(10, POSE)
+            self.observe(11, POSE)
+            self.assertEqual(["camera_view_unavailable"], [event["type"] for event in self.events()])
+            self.observe(12, POSE)
+        self.assertCountEqual(["camera_view_unavailable", "zone"], [event["type"] for event in self.events()])
+        zone = self.flow.client.get(self.flow.binding_zone_url, headers=self.flow.binding_headers).json()
+        self.assertEqual("ready", zone["view_status"])
+
+    def test_brief_loss_does_not_require_redraw(self) -> None:
+        self.enable()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.flow.agents.storage, config)
+        self.processor = ZoneMonitoringProcessor(config, tracker)
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(None, False)):
+            for seconds in range(1, 5):
+                self.observe(seconds, {})
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(POLYGON, False)):
+            for seconds in range(5, 8):
+                self.observe(seconds, {})
+        self.assertEqual([], self.events())
+        zone = self.flow.client.get(self.flow.binding_zone_url, headers=self.flow.binding_headers).json()
+        self.assertEqual("ready", zone["view_status"])
+
+    def test_watchdog_warns_when_no_more_frames_arrive_during_pause(self) -> None:
+        self.enable()
+        config = MonitoringConfig(zone_view_unavailable_timeout_seconds=6)
+        tracker = ZoneViewTracker(self.flow.agents.storage, config)
+        self.processor = ZoneMonitoringProcessor(config, tracker)
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(None, False)):
+            self.observe(1, POSE)
+        watchdog = DetectionLossWatchdog(self.uows, config)
+        for seconds in (7, 8):
+            with patch("terentiy_server.application.monitoring.utc_now", return_value=self.base + timedelta(seconds=seconds)):
+                watchdog.tick()
+        self.assertEqual(["camera_view_unavailable"], [event["type"] for event in self.events()])
+
+    def test_monitoring_uses_projection_instead_of_reference_coordinates(self) -> None:
+        self.enable()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.flow.agents.storage, config)
+        self.processor = ZoneMonitoringProcessor(config, tracker)
+        shifted = [[0.52, 0.6], [0.9, 0.6], [0.9, 0.95], [0.52, 0.95]]
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(shifted, False)):
+            self.observe(1, POSE)
+        self.assertEqual([], self.events())
+        with self.uows() as uow:
+            saved = uow.monitoring.camera_state(self.reference.agent_id)["zone_view"]
+        self.assertEqual(shifted, saved["zones"][self.flow.binding_zone["zone_id"]]["polygon"])
+
+    def test_current_frame_returns_the_polygon_for_that_frame_and_zone_version(self) -> None:
+        self.enable()
+        config = MonitoringConfig()
+        tracker = ZoneViewTracker(self.flow.agents.storage, config)
+        self.flow.jobs.monitoring = ZoneMonitoringProcessor(config, tracker)
+        projected = [[0.24, 0.6], [0.84, 0.6], [0.84, 0.95], [0.24, 0.95]]
+        with patch.object(tracker, "_features", return_value=None), patch.object(tracker, "_polygon", return_value=(projected, False)):
+            frame_id = self.flow._analyze_binding_frame({})
+
+        url = self.flow.binding_zones_url.removesuffix("/zones") + "/current-frame"
+        view = self.flow.client.get(url, headers=self.flow.binding_headers).json()
+        zone_id = self.flow.binding_zone["zone_id"]
+        self.assertEqual(frame_id, view["frame_id"])
+        self.assertEqual({"version": 1, "polygon": projected}, view["zone_projections"][zone_id])
+        self.assertEqual({"version": 1, "status": "ready"}, view["zone_view_statuses"][zone_id])
+
+        redraw = self.flow.client.patch(self.flow.binding_zone_url, headers=self.flow.binding_headers, json={
+            "reference_frame_id": frame_id, "polygon": POLYGON, "revision": 2,
+        })
+        self.assertEqual(200, redraw.status_code, redraw.text)
+        view = self.flow.client.get(url, headers=self.flow.binding_headers).json()
+        self.assertEqual({"version": 2, "polygon": POLYGON}, view["zone_projections"][zone_id])
+
+    def test_redraw_frame_is_latest_even_if_worker_has_not_projected_it(self) -> None:
+        self.enable()
+        frame_id = self.flow._analyze_binding_frame({})
+        with self.uows() as uow:
+            uow.monitoring.save_camera_state(self.reference.agent_id, {"zone_view": {
+                "frame_id": self.reference.id,
+                "zones": {},
+            }})
+        url = self.flow.binding_zones_url.removesuffix("/zones") + "/current-frame"
+        view = self.flow.client.get(url, headers=self.flow.binding_headers, params={"latest": True}).json()
+        self.assertEqual(frame_id, view["frame_id"])
+        self.assertEqual({}, view["zone_projections"])
+
+    def test_cooldown_starts_at_first_alert_and_suppresses_reentry_without_deferring_it(self) -> None:
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.enable()
+        self.observe(5)
+        first = self.events()[0]["event_id"]
+        self.observe(6, {"people": []})
+        self.observe(7)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+
+        self.observe(8, {"people": []})
+        self.observe(9, {"people": []})
+        # At 60s from enable, the last alert is only 55s old.
+        self.observe(60)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.observe(65)
+        self.assertEqual([first], [event["event_id"] for event in self.events()])
+        self.observe(66, {"people": []})
+        self.observe(67, {"people": []})
+        self.observe(68)
+        self.assertEqual(2, len(self.events()))
+
+    def test_cooldown_ends_exactly_60_seconds_after_alert(self) -> None:
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.enable()
+        self.observe(5)
+        self.observe(63, {"people": []})
+        self.observe(64, {"people": []})
+        self.observe(65)
+        self.assertEqual(2, len(self.events()))
+
     def test_dwell_deduplication_reentry_and_out_of_order(self) -> None:
         self.enable([{"trigger": "enter", "hold_seconds": 10}] * 2)
         self.observe(0)
@@ -152,20 +312,21 @@ class MonitoringIntegrationTests(unittest.TestCase):
         self.observe(12)
         self.assertEqual(1, len(self.events()))
         self.observe(13, {"people": []})
-        self.observe(14)
-        self.observe(24)
+        self.observe(14, {"people": []})
+        self.observe(15)
+        self.observe(25)
         self.assertEqual(2, len(self.events()))
 
     def test_restart_resets_timers_but_preserves_notifications(self) -> None:
         self.enable([{"trigger": "enter", "hold_seconds": 10}])
         self.observe(0)
         self.observe(9)
-        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         self.observe(10)
         self.assertEqual([], self.events())
         self.observe(20)
         first = self.events()[0]["event_id"]
-        self.processor = ZoneMonitoringProcessor(MonitoringConfig())
+        self.processor = ZoneMonitoringProcessor(MonitoringConfig(zone_alert_cooldown_seconds=0))
         self.observe(21)
         self.assertEqual(first, self.events()[0]["event_id"])
 
@@ -438,9 +599,12 @@ class MonitoringConfigTests(unittest.TestCase):
     def test_defaults_and_invalid_values(self) -> None:
         self.assertEqual(20, MonitoringConfig().detection_loss_timeout_seconds)
         self.assertEqual(3, MonitoringConfig().zone_boundary_margin_percent)
+        self.assertEqual(2, MonitoringConfig().zone_exit_confirmation_frames)
+        self.assertEqual(60, MonitoringConfig().zone_alert_cooldown_seconds)
         for kwargs in (
             {"detection_loss_timeout_seconds": 0}, {"detection_loss_timeout_seconds": True},
             {"zone_boundary_margin_percent": float("nan")}, {"zone_boundary_margin_percent": 101},
+            {"zone_alert_cooldown_seconds": -1}, {"zone_exit_confirmation_frames": 0},
             {"observation_timeout_seconds": float("inf")}, {"observation_timeout_seconds": True},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
