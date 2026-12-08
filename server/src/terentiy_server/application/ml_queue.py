@@ -71,8 +71,9 @@ class SqlAlchemyMlQueueService:
                     LOGGER.warning("Skipping zone processing after lease expiry | frame_id=%s", frame.id)
                     return
                 projections = self.monitoring.process(frame, analysis, uow)
-                self.zone_frames.process(frame, analysis, uow.zones, projections)
-                LOGGER.info("Binding processing completed | frame_id=%s", frame.id)
+                if projections is not None:
+                    self.zone_frames.process(frame, analysis, uow.zones, projections)
+                    LOGGER.info("Binding processing completed | frame_id=%s", frame.id)
             LOGGER.info("Zone processing committed | frame_id=%s", frame.id)
         except Exception:
             LOGGER.exception("Zone processing failed; ML result and fall are saved | frame_id=%s", frame.id)

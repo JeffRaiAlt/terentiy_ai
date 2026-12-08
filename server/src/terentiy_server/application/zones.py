@@ -144,7 +144,7 @@ class SqlAlchemyZoneFrameService:
 
     def process(
         self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository,
-        projections: dict[str, list[list[float]]] | None = None,
+        projections: dict[str, list[list[float]]],
     ) -> None:
         now = utc_now()
         for item in zones.active_binding_sessions(frame.agent_id, frame.camera_id):
@@ -163,7 +163,7 @@ class SqlAlchemyZoneFrameService:
                 if zone is not None:
                     _refresh_binding_state(zones, zone, now)
                 continue
-            polygon = zone.polygon if projections is None else projections.get(zone.id)
+            polygon = projections.get(zone.id)
             if polygon is None:
                 zones.save_binding_session(replace(
                     item, saw_frame=True, last_frame_captured_at=frame.captured_at,

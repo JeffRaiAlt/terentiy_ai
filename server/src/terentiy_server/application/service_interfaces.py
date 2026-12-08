@@ -86,11 +86,13 @@ class ZoneService(Protocol):
 class ZoneFrameService(Protocol):
     def process(
         self, frame: FrameRecord, analysis: dict[str, Any], zones: ZoneRepository,
-        projections: dict[str, list[list[float]]] | None = None,
+        projections: dict[str, list[list[float]]],
     ) -> None: ...
 
 
 class FrameMonitoringService(Protocol):
+    """Return no result for skipped frames and a projection map for usable frames."""
+
     def process(
         self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork,
     ) -> dict[str, list[list[float]]] | None: ...

@@ -36,14 +36,13 @@ class ZoneMonitoringProcessor:
     def process(
         self, frame: FrameRecord, analysis: dict[str, Any], uow: ServerUnitOfWork,
     ) -> dict[str, list[list[float]]] | None:
-        projections = {} if self.view_tracker is not None else None
         uow.monitoring.lock_camera(frame.agent_id)
         state = uow.monitoring.camera_state(frame.agent_id)
         captured, now = as_utc(frame.captured_at), utc_now()
         if captured > now + timedelta(seconds=self.config.observation_timeout_seconds):
-            return projections
+            return None
         if state.get("last_captured_at") and captured <= utc_datetime(state["last_captured_at"]):
-            return projections
+            return None
         capture_gap = state.get("last_captured_at") and (captured - utc_datetime(state["last_captured_at"])).total_seconds() > self.config.observation_timeout_seconds
         self._restart_if_needed(state, now)
         state["last_captured_at"] = utc_iso(captured)
@@ -55,17 +54,21 @@ class ZoneMonitoringProcessor:
             reset_delays(state)
         if stale or camera_unavailable(uow, frame.agent_id):
             reset_delays(state)
+            uow.monitoring.save_camera_state(frame.agent_id, state)
+            return None
+
+        observation = self.observations.from_frame(frame, analysis)
+        self._record_observation(state, observation, now)
+        camera_zones = uow.zones.camera_zones(frame.agent_id, frame.camera_id)
+        if self.view_tracker is None:
+            projections = {zone.id: zone.polygon for zone in camera_zones}
         else:
-            observation = self.observations.from_frame(frame, analysis)
-            self._record_observation(state, observation, now)
-            camera_zones = uow.zones.camera_zones(frame.agent_id, frame.camera_id)
-            if self.view_tracker is not None:
-                if gap or capture_gap:
-                    for record in state.get("zone_view", {}).get("zones", {}).values():
-                        record.pop("recovery_frames", None)
-                        record.pop("outside_frames", None)
-                projections = self.view_tracker.project(frame, analysis, camera_zones, state, uow, now)
-            self._zones(frame, observation, state, uow, camera_zones, projections)
+            if gap or capture_gap:
+                for record in state.get("zone_view", {}).get("zones", {}).values():
+                    record.pop("recovery_frames", None)
+                    record.pop("outside_frames", None)
+            projections = self.view_tracker.project(frame, analysis, camera_zones, state, uow, now)
+        self._zones(frame, observation, state, uow, camera_zones, projections)
         uow.monitoring.save_camera_state(frame.agent_id, state)
         return projections
 
@@ -86,7 +89,7 @@ class ZoneMonitoringProcessor:
 
     def _zones(
         self, frame: FrameRecord, observation: Observation, state: dict[str, Any], uow: ServerUnitOfWork,
-        camera_zones: list[ZoneRecord], projections: dict[str, list[list[float]]] | None,
+        camera_zones: list[ZoneRecord], projections: dict[str, list[list[float]]],
     ) -> None:
         zones = state.setdefault("zones", {})
         enabled = [zone for zone in camera_zones if zone.enabled and zone.state == "bound"]
@@ -103,7 +106,7 @@ class ZoneMonitoringProcessor:
         for zone in enabled:
             if zone.enabled_at is None or observation.captured_at < as_utc(zone.enabled_at):
                 continue
-            polygon = zone.polygon if projections is None else projections.get(zone.id)
+            polygon = projections.get(zone.id)
             if polygon is None:
                 episode = zones.get(zone.id, {}).get("episode", {})
                 episode.pop("timers", None)
